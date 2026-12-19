@@ -1,18 +1,23 @@
 /**
- * HoloCube "Teo" — Milestone 2 (v0.2): Full-Color 240x240 Desktop Hologram Suite
+ * HoloCube "Teo" — v0.3: Full-Color 240x240 Hologram Suite + GIF Player + Web Uploader
  *
  * Controls (EC11 Front-Right Rotary Encoder):
- *  - Turn Left / Right : Cycle modes (Aquarium -> Emo Eyes -> Music Visualizer -> Nixie Clock -> 3D Reactor)
- *  - Short Press       : Context action (Feed Teo / Heart Eyes / Visualizer Style / Cycle 3D Color)
- *  - Long Press (0.8s) : Toggle Prism Mirror Mode (Horizontal Flip for 30mm beam-splitter prism, saved!)
- *
- * Optional Magnet Interaction (49E Linear Hall Sensor on GPIO 6 when soldered):
- *  - North pole (+)    : Feed fish (in Aquarium) / Trigger Heart Eyes (in Emo Eyes)
- *  - South pole (-)    : Trigger Heart Eyes / Cycle next mode
+ *  - Turn Left / Right : Cycle 7 modes
+ *      0: AQUARIUM (Pure ASCII Art sinuous fish + companion fish + crab)
+ *      1: TEO EYES (Emo robot eyes + heart eyes)
+ *      2: VISUALIZER (16-band real-time FFT from INMP441 mic)
+ *      3: NIXIE CLOCK (Glowing amber Nixie tubes + Moon phase)
+ *      4: GALAXY 3D (Depth-shaded 3D spiral particle galaxy)
+ *      5: POMODORO (Circular glowing 25/5 countdown timer)
+ *      6: GIF PLAYER (Plays uploaded .gif files from LittleFS)
+ *  - Short Press       : Context action (Feed / Heart / Style / Theme / Start-Pause / Next GIF)
+ *  - Long Press (0.8s) : Toggle Prism Mirror Mode (saved in Flash)
  */
 
 #include <Arduino.h>
 #include <WiFi.h>
+#include <WebServer.h>
+#include <LittleFS.h>
 #include <Preferences.h>
 #include <LovyanGFX.hpp>
 #include <driver/i2s.h>
@@ -23,9 +28,10 @@
 #include "secrets.h"
 #include "aquarium_engine.h"
 #include "modes.h"
+#include "gif_player.h"
 
 // =============================================================================
-// 1. LOVYANGFX ST7789 240x240 (Supports live horizontal Mirror flip for prism!)
+// 1. LOVYANGFX ST7789 240x240
 // =============================================================================
 class HoloDisplay : public lgfx::LGFX_Device {
     lgfx::Panel_ST7789 _panel;
@@ -37,7 +43,7 @@ public:
         {
             auto cfg = _bus.config();
             cfg.spi_host    = SPI2_HOST;
-            cfg.spi_mode    = 3;          // Required when CS is tied to GND
+            cfg.spi_mode    = 3;
             cfg.freq_write  = 40000000;
             cfg.freq_read   = 16000000;
             cfg.spi_3wire   = true;
@@ -80,6 +86,10 @@ public:
 HoloDisplay lcd;
 LGFX_Sprite canvas(&lcd);
 Preferences prefs;
+WebServer server(80);
+GifManager gifMgr;
+
+String ipStr = "Offline";
 
 // =============================================================================
 // 2. AUDIO SUBSYSTEM (I2S0 = INMP441 Mic, I2S1 = MAX98357A Speaker)
@@ -156,12 +166,10 @@ void playChirp(float freqHz, int ms, float amp = 0.22f) {
     i2s_write(I2S_NUM_1, buf, sizeof(buf), &bw, pdMS_TO_TICKS(50));
 }
 
-// Fast 128-point radix-2 FFT for real-time 16-band INMP441 visualizer
 constexpr int FFT_N = 128;
 float vReal[FFT_N], vImag[FFT_N];
 
 void computeFFT128() {
-    // Bit-reversal permutation
     int j = 0;
     for (int i = 0; i < FFT_N - 1; ++i) {
         if (i < j) {
@@ -172,7 +180,6 @@ void computeFFT128() {
         while (k <= j) { j -= k; k >>= 1; }
         j += k;
     }
-    // Butterfly stages
     for (int len = 2; len <= FFT_N; len <<= 1) {
         float ang = -2.0f * PI / len;
         float wlenR = cosf(ang), wlenI = sinf(ang);
@@ -197,24 +204,16 @@ void computeFFT128() {
 void updateVisualizerFromMic(VisualizerState& vs, float dt) {
     int32_t raw[FFT_N];
     size_t br = 0;
-    if (i2s_read(I2S_NUM_0, raw, sizeof(raw), &br, pdMS_TO_TICKS(15)) != ESP_OK || br < sizeof(raw)) {
-        return;
-    }
-
-    // DC removal + Hann window
+    if (i2s_read(I2S_NUM_0, raw, sizeof(raw), &br, pdMS_TO_TICKS(15)) != ESP_OK || br < sizeof(raw)) return;
     float mean = 0.0f;
     for (int i = 0; i < FFT_N; ++i) mean += (float)(raw[i] >> 14);
     mean /= FFT_N;
-
     for (int i = 0; i < FFT_N; ++i) {
         float w = 0.5f * (1.0f - cosf(2.0f * PI * i / (FFT_N - 1)));
         vReal[i] = ((float)(raw[i] >> 14) - mean) * w;
         vImag[i] = 0.0f;
     }
-
     computeFFT128();
-
-    // Group 60 useful frequency bins (skip bins 0..2 = 0..375Hz DC/fan rumble!) into 16 bands
     for (int b = 0; b < VisualizerState::NUM_BANDS; ++b) {
         int startBin = 3 + b * 3;
         float magSum = 0.0f;
@@ -223,14 +222,10 @@ void updateVisualizerFromMic(VisualizerState& vs, float dt) {
             magSum += sqrtf(vReal[idx] * vReal[idx] + vImag[idx] * vImag[idx]);
         }
         float val = (magSum / 3.0f) / 14000.0f;
-        // Soft noise gate so quiet room fan stays calm
         if (val < 0.06f) val = 0.0f;
         val = constrain(val, 0.0f, 1.0f);
-
-        // Smooth attack / gentle fall
         if (val > vs.levels[b]) vs.levels[b] += (val - vs.levels[b]) * min(1.0f, 22.0f * dt);
         else                    vs.levels[b] += (val - vs.levels[b]) * min(1.0f, 7.0f * dt);
-
         if (vs.levels[b] > vs.peaks[b]) vs.peaks[b] = vs.levels[b];
         else                            vs.peaks[b] = max(0.0f, vs.peaks[b] - 0.55f * dt);
     }
@@ -246,10 +241,11 @@ enum class HoloMode : uint8_t {
     NIXIE      = 3,
     GALAXY     = 4,
     POMODORO   = 5,
-    MODE_COUNT = 6
+    GIF_PLAYER = 6,
+    MODE_COUNT = 7
 };
 
-const char* MODE_NAMES[] = {"AQUARIUM", "TEO EYES", "VISUALIZER", "NIXIE CLOCK", "GALAXY 3D", "POMODORO"};
+const char* MODE_NAMES[] = {"AQUARIUM", "TEO EYES", "VISUALIZER", "NIXIE CLOCK", "GALAXY 3D", "POMODORO", "GIF PLAYER"};
 
 HoloMode currentMode = HoloMode::AQUARIUM;
 AquariumEngine aquarium;
@@ -268,7 +264,6 @@ bool swLast = HIGH;
 uint32_t swDownMs = 0;
 bool swLongDone = false;
 
-// Optional 49E Hall sensor (auto-skips triggers if sensor isn't soldered yet)
 int hallBaseline = 2048;
 bool hallEnabled = false;
 uint32_t lastHallTrigMs = 0;
@@ -285,26 +280,33 @@ void IRAM_ATTR onEncoderISR() {
     encPrev = cur;
 }
 
-void showToast(const char* text, uint32_t durationMs = 1100) {
+void showToast(const char* text, uint32_t durationMs = 1000) {
     toastText = text;
     toastUntilMs = millis() + durationMs;
 }
 
 void applyMirrorSetting() {
-    // LovyanGFX rotations 0..3 = normal, 4..7 = horizontally mirrored for Pepper's Ghost prism!
     lcd.setRotation(mirrorMode ? 4 : 0);
 }
 
 int currentHour() {
     struct tm ti;
     if (ntpSynced && getLocalTime(&ti, 1)) return ti.tm_hour;
-    return 14; // Default crisp daylight theme before NTP sync
+    return 14;
 }
 
 int readHallAvg() {
     int sum = 0;
     for (int i = 0; i < 8; ++i) sum += analogRead(PIN_HALL_OUT);
     return sum / 8;
+}
+
+void setMode(HoloMode m) {
+    if (currentMode == HoloMode::GIF_PLAYER && m != HoloMode::GIF_PLAYER) {
+        gifMgr.closeCurrent();
+    }
+    currentMode = m;
+    showToast(MODE_NAMES[(int)m], 900);
 }
 
 void handleShortPress() {
@@ -336,24 +338,25 @@ void handleShortPress() {
             showToast(pomoState.running ? "START" : "PAUSE", 700);
             playChirp(pomoState.running ? 1174.66f : 659.25f, 65, 0.18f);
             break;
+        case HoloMode::GIF_PLAYER:
+            gifMgr.nextGif();
+            playChirp(1046.5f, 45, 0.14f);
+            break;
         default:
             break;
     }
 }
 
 void handleEncoderAndHall(uint32_t nowMs) {
-    // 1. Rotary turn -> cycle modes
     int32_t detent = encRaw / 4;
     if (detent != lastEncDetent) {
         int dir = (detent > lastEncDetent) ? 1 : -1;
         lastEncDetent = detent;
         int m = ((int)currentMode + dir + (int)HoloMode::MODE_COUNT) % (int)HoloMode::MODE_COUNT;
-        currentMode = (HoloMode)m;
-        showToast(MODE_NAMES[m], 900);
+        setMode((HoloMode)m);
         playChirp(dir > 0 ? 784.0f : 659.25f, 35, 0.12f);
     }
 
-    // 2. Push button: short press = context action, long press (0.8s) = toggle Mirror Mode
     bool sw = digitalRead(PIN_ENC_SW);
     if (swLast == HIGH && sw == LOW) {
         swDownMs = nowMs;
@@ -366,23 +369,20 @@ void handleEncoderAndHall(uint32_t nowMs) {
         showToast(mirrorMode ? "MIRROR: ON" : "MIRROR: OFF", 1200);
         playChirp(mirrorMode ? 1046.5f : 523.25f, 90, 0.20f);
     } else if (swLast == LOW && sw == HIGH) {
-        if (!swLongDone && (nowMs - swDownMs >= 25)) {
-            handleShortPress();
-        }
+        if (!swLongDone && (nowMs - swDownMs >= 25)) handleShortPress();
     }
     swLast = sw;
 
-    // 3. Optional 49E Hall sensor magnet interaction
     if (hallEnabled && (nowMs - lastHallTrigMs > 900)) {
         int diff = readHallAvg() - hallBaseline;
-        if (diff > 220) {        // North pole (+) -> Feed fish or Heart eyes
+        if (diff > 220) {
             lastHallTrigMs = nowMs;
             if (currentMode == HoloMode::AQUARIUM) aquarium.dropFood(6);
             else eyeState.loveUntilMs = nowMs + 2200;
             playChirp(1396.9f, 60, 0.16f);
-        } else if (diff < -220) { // South pole (-) -> Heart eyes
+        } else if (diff < -220) {
             lastHallTrigMs = nowMs;
-            currentMode = HoloMode::EMO_EYES;
+            setMode(HoloMode::EMO_EYES);
             eyeState.loveUntilMs = nowMs + 2400;
             playChirp(1568.0f, 65, 0.16f);
         }
@@ -390,12 +390,181 @@ void handleEncoderAndHall(uint32_t nowMs) {
 }
 
 // =============================================================================
-// 4. SETUP & LOOP
+// 4. LOCAL WEB UI (GIF Uploader + Mode Switcher + Mirror Toggle)
+// =============================================================================
+const char INDEX_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html><html lang="vi"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HoloCube GIF Studio</title>
+<style>
+  *{box-sizing:border-box}
+  body{font-family:system-ui,sans-serif;background:#0b1120;color:#e2e8f0;margin:0;padding:18px}
+  .wrap{max-width:620px;margin:0 auto}
+  h2{color:#38bdf8;text-align:center;margin:0 0 14px}
+  .card{background:#1e293b;border:1px solid #334155;border-radius:14px;padding:16px;margin-bottom:14px}
+  .modes{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px}
+  button{padding:10px 12px;border:0;border-radius:10px;font-weight:700;cursor:pointer;font-size:13.5px}
+  .mbtn{background:#334155;color:#f8fafc} .mbtn:hover{background:#0284c7}
+  .up{background:#22c55e;color:#0f172a;width:100%;margin-top:10px;font-size:15px}
+  .mir{background:#f59e0b;color:#0f172a;width:100%;margin-top:8px}
+  .row{display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid #334155;font-size:14px}
+  .del{background:#ef4444;color:#fff;padding:5px 10px;font-size:12px}
+  .play{background:#38bdf8;color:#0f172a;padding:5px 10px;font-size:12px;margin-right:6px}
+  .info{font-size:13px;color:#94a3b8;margin-top:6px}
+</style></head><body>
+<div class="wrap">
+  <h2>&gt;&lt;((((o&gt; HoloCube "Tèo" — Điều khiển &amp; Upload GIF</h2>
+  <div class="card">
+    <div class="modes">
+      <button class="mbtn" onclick="go('/mode?m=0')">Bể cá ASCII</button>
+      <button class="mbtn" onclick="go('/mode?m=1')">Mắt Tèo</button>
+      <button class="mbtn" onclick="go('/mode?m=2')">Sóng nhạc</button>
+      <button class="mbtn" onclick="go('/mode?m=3')">Nixie Clock</button>
+      <button class="mbtn" onclick="go('/mode?m=4')">Galaxy 3D</button>
+      <button class="mbtn" onclick="go('/mode?m=5')">Pomodoro</button>
+      <button class="mbtn" onclick="go('/mode?m=6')">GIF Player</button>
+    </div>
+    <button class="mir" onclick="go('/mirror')">Bật / Tắt Lật gương (Mirror) cho Lăng kính 30mm</button>
+  </div>
+
+  <div class="card">
+    <h3 style="margin:0 0 8px;color:#34d399">Upload file GIF (tối ưu 240×240 nền đen)</h3>
+    <input type="file" id="f" accept=".gif" style="width:100%;color:#cbd5e1">
+    <button class="up" onclick="uploadGif()">Tải GIF lên HoloCube</button>
+    <div class="info" id="st">Đang tải danh sách bộ nhớ...</div>
+  </div>
+
+  <div class="card">
+    <h3 style="margin:0 0 8px;color:#fbbf24">Danh sách GIF trong Flash</h3>
+    <div id="list"></div>
+  </div>
+</div>
+<script>
+async function go(u){ const r=await fetch(u); document.getElementById('st').innerText=await r.text(); }
+async function loadList(){
+  const r = await fetch('/list'); const d = await r.json();
+  document.getElementById('st').innerText = `Bộ nhớ LittleFS: đã dùng ${d.used_kb} KB / ${d.total_kb} KB (trống ${d.free_kb} KB)`;
+  const el = document.getElementById('list');
+  if(!d.files.length){ el.innerHTML='<div class="info">Chưa có file GIF nào.</div>'; return; }
+  el.innerHTML = d.files.map((f,i)=>
+    `<div class="row"><span>${f.name} (${f.kb} KB)</span><span>`+
+    `<button class="play" onclick="go('/playgif?idx=${i}')">Chiếu</button>`+
+    `<button class="del" onclick="delGif('${f.name}')">Xóa</button></span></div>`
+  ).join('');
+}
+async function delGif(n){ await fetch('/delete?name='+encodeURIComponent(n)); loadList(); }
+async function uploadGif(){
+  const inp = document.getElementById('f');
+  if(!inp.files.length) return;
+  const fd = new FormData(); fd.append('gif', inp.files[0]);
+  document.getElementById('st').innerText = 'Đang upload... đừng tắt nguồn!';
+  const r = await fetch('/upload', {method:'POST', body:fd});
+  document.getElementById('st').innerText = await r.text();
+  inp.value='';
+  loadList();
+}
+loadList();
+</script></body></html>
+)rawliteral";
+
+File uploadFile;
+
+void setupWebServer() {
+    server.on("/", HTTP_GET, []() { server.send_P(200, "text/html", INDEX_HTML); });
+
+    server.on("/mode", HTTP_GET, []() {
+        if (server.hasArg("m")) {
+            int m = constrain(server.arg("m").toInt(), 0, (int)HoloMode::MODE_COUNT - 1);
+            setMode((HoloMode)m);
+            server.send(200, "text/plain", String("Da chuyen: ") + MODE_NAMES[m]);
+        } else {
+            server.send(400, "text/plain", "Missing m");
+        }
+    });
+
+    server.on("/mirror", HTTP_GET, []() {
+        mirrorMode = !mirrorMode;
+        prefs.putBool("mirror", mirrorMode);
+        applyMirrorSetting();
+        showToast(mirrorMode ? "MIRROR: ON" : "MIRROR: OFF", 1200);
+        server.send(200, "text/plain", mirrorMode ? "Mirror: ON (dung cho lang kinh)" : "Mirror: OFF (nhin truc tiep)");
+    });
+
+    server.on("/list", HTTP_GET, []() {
+        gifMgr.refreshList();
+        size_t total = LittleFS.totalBytes() / 1024;
+        size_t used  = LittleFS.usedBytes() / 1024;
+        String json = "{\"total_kb\":" + String(total) + ",\"used_kb\":" + String(used) +
+                      ",\"free_kb\":" + String(total > used ? total - used : 0) + ",\"files\":[";
+        for (size_t i = 0; i < gifMgr.files.size(); ++i) {
+            File f = LittleFS.open(gifMgr.files[i], "r");
+            size_t kb = f ? (f.size() / 1024) : 0;
+            if (f) f.close();
+            if (i > 0) json += ",";
+            json += "{\"name\":\"" + gifMgr.files[i] + "\",\"kb\":" + String(kb) + "}";
+        }
+        json += "]}";
+        server.send(200, "application/json", json);
+    });
+
+    server.on("/playgif", HTTP_GET, []() {
+        gifMgr.refreshList();
+        int idx = server.hasArg("idx") ? server.arg("idx").toInt() : 0;
+        setMode(HoloMode::GIF_PLAYER);
+        gifMgr.openIndex(idx);
+        server.send(200, "text/plain", "Dang chieu GIF #" + String(idx));
+    });
+
+    server.on("/delete", HTTP_GET, []() {
+        String name = server.hasArg("name") ? server.arg("name") : "";
+        if (!name.startsWith("/")) name = "/" + name;
+        gifMgr.closeCurrent();
+        bool ok = LittleFS.remove(name);
+        gifMgr.refreshList();
+        server.send(200, "text/plain", ok ? ("Da xoa " + name) : "Khong tim thay file");
+    });
+
+    server.on("/upload", HTTP_POST,
+        []() {
+            gifMgr.refreshList();
+            setMode(HoloMode::GIF_PLAYER);
+            if (!gifMgr.files.empty()) gifMgr.openIndex((int)gifMgr.files.size() - 1);
+            server.send(200, "text/plain", "Upload thanh cong! Dang chieu tren man hinh!");
+        },
+        []() {
+            HTTPUpload& up = server.upload();
+            if (up.status == UPLOAD_FILE_START) {
+                gifMgr.closeCurrent();
+                String fname = up.filename;
+                fname.replace(" ", "_");
+                if (!fname.startsWith("/")) fname = "/" + fname;
+                uploadFile = LittleFS.open(fname, "w");
+            } else if (up.status == UPLOAD_FILE_WRITE) {
+                if (uploadFile) uploadFile.write(up.buf, up.currentSize);
+            } else if (up.status == UPLOAD_FILE_END) {
+                if (uploadFile) uploadFile.close();
+            }
+        }
+    );
+
+    server.begin();
+}
+
+// =============================================================================
+// 5. SETUP & LOOP
 // =============================================================================
 void setup() {
     Serial.begin(115200);
     delay(250);
-    Serial.println("\n=== HoloCube 'Teo' v0.2 — Full Color Suite ===");
+    Serial.println("\n=== HoloCube 'Teo' v0.3 — Full Suite + GIF Studio ===");
+
+    if (!LittleFS.begin(true)) {
+        Serial.println("LittleFS mount FAILED!");
+    } else {
+        Serial.printf("LittleFS OK: %u / %u KB used\n",
+                      (unsigned)(LittleFS.usedBytes() / 1024),
+                      (unsigned)(LittleFS.totalBytes() / 1024));
+    }
 
     prefs.begin("holocube", false);
     mirrorMode = prefs.getBool("mirror", false);
@@ -406,7 +575,6 @@ void setup() {
     canvas.setColorDepth(16);
     canvas.createSprite(240, 240);
 
-    // Splash frame
     canvas.fillSprite(TFT_BLACK);
     canvas.setTextColor(rgb565(0, 240, 255));
     canvas.setTextSize(3);
@@ -415,10 +583,11 @@ void setup() {
     canvas.setTextSize(2);
     canvas.setTextColor(rgb565(255, 200, 60));
     canvas.setCursor(78, 134);
-    canvas.print("TEO v0.2");
+    canvas.print("TEO v0.3");
     canvas.pushSprite(0, 0);
 
-    // Encoder init
+    gifMgr.begin(&canvas);
+
     pinMode(PIN_ENC_A, INPUT_PULLUP);
     pinMode(PIN_ENC_B, INPUT_PULLUP);
     pinMode(PIN_ENC_SW, INPUT_PULLUP);
@@ -426,7 +595,6 @@ void setup() {
     attachInterrupt(digitalPinToInterrupt(PIN_ENC_A), onEncoderISR, CHANGE);
     attachInterrupt(digitalPinToInterrupt(PIN_ENC_B), onEncoderISR, CHANGE);
 
-    // Check if 49E Hall sensor is soldered (stable mid-rail ~1400..2700 with low noise)
     analogReadResolution(12);
     int hMin = 4096, hMax = 0, hSum = 0;
     for (int i = 0; i < 16; ++i) {
@@ -438,30 +606,29 @@ void setup() {
     }
     hallBaseline = hSum / 16;
     hallEnabled = (hallBaseline > 1400 && hallBaseline < 2700 && (hMax - hMin) < 120);
-    Serial.printf("Hall 49E: %s (baseline=%d, spread=%d)\n", hallEnabled ? "ACTIVE" : "NOT CONNECTED", hallBaseline, hMax - hMin);
 
-    // Audio init + pleasant 2-note startup chime
     initAudio();
     playChirp(659.25f, 90, 0.22f);
     playChirp(987.77f, 130, 0.22f);
 
-    // Non-blocking quick Wi-Fi connect for real Vietnam NTP time (UTC+7)
     WiFi.mode(WIFI_STA);
     WiFi.begin(WIFI_SSID, WIFI_PASS);
     uint32_t t0 = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - t0 < 3500) {
+    while (WiFi.status() != WL_CONNECTED && millis() - t0 < 8000) {
         delay(150);
     }
     if (WiFi.status() == WL_CONNECTED) {
         WiFi.setSleep(WIFI_PS_MIN_MODEM);
         WiFi.setTxPower(WIFI_POWER_11dBm);
+        ipStr = WiFi.localIP().toString();
         configTime(7 * 3600, 0, "pool.ntp.org", "time.nist.gov");
         ntpSynced = true;
-        Serial.printf("WiFi OK! IP=%s\n", WiFi.localIP().toString().c_str());
+        Serial.printf("WiFi OK! Open http://%s\n", ipStr.c_str());
     } else {
-        Serial.println("WiFi offline -> Uptime clock mode");
+        Serial.println("WiFi offline");
     }
 
+    setupWebServer();
     aquarium.begin();
     lastFrameMs = millis();
     showToast(MODE_NAMES[(int)currentMode], 1000);
@@ -469,11 +636,11 @@ void setup() {
 
 void loop() {
     uint32_t nowMs = millis();
+    server.handleClient();
     handleEncoderAndHall(nowMs);
 
-    // Real-time audio FFT runs smoothly whenever Visualizer is active
     float dt = (nowMs - lastFrameMs) / 1000.0f;
-    if (dt < 0.028f) {
+    if (dt < 0.024f) {
         delay(2);
         return;
     }
@@ -486,33 +653,35 @@ void loop() {
     aquarium.update(dt, nowMs);
     updatePomodoroState(pomoState, nowMs);
 
-    // Draw frame to off-screen sprite (zero flicker!)
-    canvas.fillSprite(TFT_BLACK);
-    int hr = currentHour();
-    switch (currentMode) {
-        case HoloMode::AQUARIUM:
-            renderAquariumMode(canvas, aquarium, nowMs, hr);
-            break;
-        case HoloMode::EMO_EYES:
-            renderEmoEyesMode(canvas, eyeState, nowMs, dt, hr);
-            break;
-        case HoloMode::VISUALIZER:
-            renderVisualizerMode(canvas, visState, nowMs, dt);
-            break;
-        case HoloMode::NIXIE:
-            renderNixieClockMode(canvas, nowMs, ntpSynced);
-            break;
-        case HoloMode::GALAXY:
-            renderGalaxyMode(canvas, nowMs, galaxyTheme);
-            break;
-        case HoloMode::POMODORO:
-            renderPomodoroMode(canvas, pomoState, nowMs);
-            break;
-        default:
-            break;
+    if (currentMode == HoloMode::GIF_PLAYER) {
+        gifMgr.renderTick(nowMs, ipStr);
+    } else {
+        canvas.fillSprite(TFT_BLACK);
+        int hr = currentHour();
+        switch (currentMode) {
+            case HoloMode::AQUARIUM:
+                renderAquariumMode(canvas, aquarium, nowMs, hr);
+                break;
+            case HoloMode::EMO_EYES:
+                renderEmoEyesMode(canvas, eyeState, nowMs, dt, hr);
+                break;
+            case HoloMode::VISUALIZER:
+                renderVisualizerMode(canvas, visState, nowMs, dt);
+                break;
+            case HoloMode::NIXIE:
+                renderNixieClockMode(canvas, nowMs, ntpSynced);
+                break;
+            case HoloMode::GALAXY:
+                renderGalaxyMode(canvas, nowMs, galaxyTheme);
+                break;
+            case HoloMode::POMODORO:
+                renderPomodoroMode(canvas, pomoState, nowMs);
+                break;
+            default:
+                break;
+        }
     }
 
-    // Subtle toast pill when switching modes or toggling mirror
     if (nowMs < toastUntilMs && toastText && toastText[0] != '\0') {
         int tw = strlen(toastText) * 6 + 16;
         int tx = (240 - tw) / 2;
