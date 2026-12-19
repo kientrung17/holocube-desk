@@ -6,8 +6,9 @@ firmware/.vscode/
 firmware/include/secrets.h
 .env
 
-# Python / OS artifacts
+# Python / OS / Debug audio artifacts
 __pycache__/
 *.pyc
+*.wav
 .DS_Store
 Thumbs.db
