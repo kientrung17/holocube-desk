@@ -28,31 +28,188 @@ inline void drawSeaweed240(LGFX_Sprite& cv, int baseX, int height, uint32_t nowM
     }
 }
 
+inline void drawSinuousFish(LGFX_Sprite& cv, float cx, float cy, bool facingRight, bool chomping,
+                            uint32_t nowMs, uint16_t bodyCol, uint16_t finCol, uint16_t accentCol,
+                            float speedBoost) {
+    float dir = facingRight ? 1.0f : -1.0f;
+    float t = nowMs * (0.0085f + speedBoost * 0.006f);
+
+    // 7-segment articulated spine traveling sine wave from head (0) to tail tip (6)
+    constexpr int SEGS = 7;
+    const float widths[SEGS] = {8.5f, 10.5f, 9.0f, 6.8f, 4.4f, 2.2f, 1.0f};
+    const float stepX = 6.2f;
+    float sx[SEGS], sy[SEGS];
+
+    for (int i = 0; i < SEGS; ++i) {
+        // Head wobbles slightly, tail whips smoothly!
+        float amp = 1.2f + i * i * 0.28f;
+        float sway = sinf(t - i * 0.72f) * amp;
+        sx[i] = cx + dir * (16.0f - i * stepX);
+        sy[i] = cy + sway;
+    }
+
+    // 1. Forked flowing tail fin (drawn behind body)
+    float tx0 = sx[SEGS - 1], ty0 = sy[SEGS - 1];
+    float tailWhip = sinf(t - 5.2f) * 7.5f;
+    float tailX = tx0 - dir * 13.0f;
+    cv.fillTriangle((int)tx0, (int)ty0, (int)tailX, (int)(ty0 - 11 + tailWhip * 0.4f),
+                    (int)(tx0 - dir * 5.0f), (int)(ty0 + tailWhip * 0.2f), finCol);
+    cv.fillTriangle((int)tx0, (int)ty0, (int)tailX, (int)(ty0 + 11 + tailWhip * 0.4f),
+                    (int)(tx0 - dir * 5.0f), (int)(ty0 + tailWhip * 0.2f), finCol);
+
+    // 2. Dorsal fin (top flowing ridge)
+    cv.fillTriangle((int)sx[1], (int)(sy[1] - 8), (int)sx[3], (int)(sy[3] - 6),
+                    (int)(sx[2] - dir * 3.0f), (int)(sy[2] - 16), finCol);
+
+    // 3. Flapping pectoral fin (mid-body)
+    float flap = sinf(t * 1.1f) * 5.0f;
+    cv.fillTriangle((int)sx[1], (int)(sy[1] + 2), (int)sx[2], (int)(sy[2] + 6),
+                    (int)(sx[2] - dir * 6.0f), (int)(sy[2] + 12 + flap), accentCol);
+
+    // 4. Tapered sinuous body segments + bright belly/stripe glow
+    for (int i = SEGS - 1; i >= 0; --i) {
+        int r = (int)roundf(widths[i]);
+        cv.fillCircle((int)sx[i], (int)sy[i], r, bodyCol);
+        if (i == 2 || i == 3) {
+            cv.drawFastVLine((int)sx[i], (int)(sy[i] - r + 2), r * 2 - 4, accentCol);
+        }
+    }
+
+    // 5. Cute glowing eye + mouth (chomps open when eating!)
+    int ex = (int)(sx[0] + dir * 2.5f);
+    int ey = (int)(sy[0] - 2.5f);
+    cv.fillCircle(ex, ey, 3, TFT_WHITE);
+    cv.fillCircle(ex + (int)dir, ey, 1, TFT_BLACK);
+
+    if (chomping) {
+        int mx = (int)(sx[0] + dir * 8.0f);
+        int my = (int)(sy[0] + 2.0f);
+        cv.fillTriangle(mx, my, mx + (int)(dir * 6), my - 5, mx + (int)(dir * 6), my + 5, TFT_BLACK);
+    }
+}
+
+inline void drawCrab(LGFX_Sprite& cv, uint32_t nowMs) {
+    // Walks gently left and right along seabed (X = 48 .. 192)
+    float walkPhase = nowMs * 0.00075f;
+    int cx = 120 + (int)(sinf(walkPhase) * 62.0f);
+    int cy = 224;
+    float step = nowMs * 0.015f;
+
+    uint16_t shellCol = rgb565(255, 85, 55);
+    uint16_t clawCol  = rgb565(255, 130, 60);
+    uint16_t eyeCol   = TFT_WHITE;
+
+    // Scuttling legs (3 per side, alternating wave)
+    for (int side = -1; side <= 1; side += 2) {
+        for (int l = 0; l < 3; ++l) {
+            float lift = sinf(step + l * 1.4f + (side > 0 ? 1.5f : 0.0f)) * 2.5f;
+            int bx = cx + side * (8 + l * 2);
+            int kx = cx + side * (14 + l * 3);
+            int ky = cy + 2 + l * 2 - (int)lift;
+            int fx = cx + side * (16 + l * 3);
+            int fy = 235 - max(0, (int)lift);
+            cv.drawLine(bx, cy + 2, kx, ky, clawCol);
+            cv.drawLine(kx, ky, fx, fy, clawCol);
+        }
+    }
+
+    // Waving claws (two little pincers up top)
+    float clawWave = sinf(nowMs * 0.0045f) * 3.5f;
+    int snip = (int)(fabsf(sinf(nowMs * 0.006f)) * 3.0f);
+    for (int side = -1; side <= 1; side += 2) {
+        int ax = cx + side * 11;
+        int ay = cy - 4;
+        int px = cx + side * 17;
+        int py = cy - 11 + (int)(side * clawWave * 0.5f);
+        cv.drawLine(ax, ay, px, py, clawCol);
+        cv.fillCircle(px, py, 4, shellCol);
+        // Open pincer notch
+        cv.drawLine(px, py, px + side * 4, py - 3 - snip, TFT_BLACK);
+    }
+
+    // Oval shell body
+    cv.fillRoundRect(cx - 12, cy - 6, 24, 13, 6, shellCol);
+    cv.fillRoundRect(cx - 9, cy - 4, 18, 5, 2, rgb565(255, 135, 95)); // highlight
+
+    // Stalked cute eyes
+    cv.drawLine(cx - 5, cy - 6, cx - 6, cy - 11, shellCol);
+    cv.drawLine(cx + 5, cy - 6, cx + 6, cy - 11, shellCol);
+    cv.fillCircle(cx - 6, cy - 11, 2, eyeCol);
+    cv.fillCircle(cx + 6, cy - 11, 2, eyeCol);
+    cv.drawPixel(cx - 6, cy - 11, TFT_BLACK);
+    cv.drawPixel(cx + 6, cy - 11, TFT_BLACK);
+}
+
+inline void drawJellyfish(LGFX_Sprite& cv, uint32_t nowMs) {
+    // Rhythmic pulsing jellyfish drifting gracefully on the left/upper side
+    float t = nowMs * 0.001f;
+    float pulse = sinf(t * 2.4f); // +1 = contracted/thrust, -1 = relaxed
+    float jx = 56.0f + sinf(t * 0.45f) * 28.0f + cosf(t * 0.19f) * 14.0f;
+    float jy = 86.0f + sinf(t * 0.55f) * 24.0f - max(0.0f, pulse) * 5.0f;
+
+    uint16_t bellCol = rgb565(235, 95, 255);
+    uint16_t coreCol = rgb565(255, 185, 255);
+    uint16_t tentCol = rgb565(170, 90, 255);
+
+    int rx = 14 - (int)(pulse * 3.0f);
+    int ry = 10 + (int)(pulse * 2.5f);
+
+    // 4 sinuous trailing tentacles
+    for (int i = 0; i < 4; ++i) {
+        int offX = (i - 1) * 7 - 3;
+        float px = jx + offX;
+        float py = jy + ry * 0.3f;
+        for (int s = 1; s <= 6; ++s) {
+            float sway = sinf(t * 3.6f - s * 0.85f + i * 1.1f) * (2.5f + s * 0.6f);
+            float nx = jx + offX + sway;
+            float ny = jy + ry * 0.3f + s * 5.8f;
+            cv.drawLine((int)px, (int)py, (int)nx, (int)ny, (s <= 3) ? bellCol : tentCol);
+            px = nx;
+            py = ny;
+        }
+    }
+
+    // Translucent-look neon bell dome
+    cv.fillEllipse((int)jx, (int)jy, rx, ry, bellCol);
+    cv.fillRect((int)jx - rx - 1, (int)jy + 1, rx * 2 + 2, ry + 2, TFT_BLACK); // flat skirt cut
+    cv.fillEllipse((int)jx, (int)(jy - 2), rx - 5, max(2, ry - 4), coreCol); // inner glow
+    // Scalloped skirt dots
+    for (int k = -1; k <= 1; ++k) {
+        cv.fillCircle((int)jx + k * (rx / 2), (int)jy + 1, 2, coreCol);
+    }
+}
+
 inline void renderAquariumMode(LGFX_Sprite& cv, AquariumEngine& aq, uint32_t nowMs, int hourOfDay) {
     // Dynamic theme by time of day (kept high-contrast on pure black for prism)
-    uint16_t fishCol   = rgb565(0, 245, 255);    // Day: Electric cyan
+    uint16_t fishCol   = rgb565(0, 235, 255);    // Day: Electric cyan
+    uint16_t finCol    = rgb565(0, 145, 255);
+    uint16_t accentCol = rgb565(255, 230, 80);
     uint16_t bubbleCol = rgb565(80, 180, 255);
     uint16_t weedCol   = rgb565(0, 210, 110);
     uint16_t foodCol   = rgb565(255, 200, 40);
 
     if (hourOfDay >= 17 && hourOfDay < 20) {     // Sunset: Warm coral/gold
         fishCol   = rgb565(255, 130, 60);
+        finCol    = rgb565(255, 70, 120);
+        accentCol = rgb565(255, 235, 130);
         bubbleCol = rgb565(255, 200, 120);
         weedCol   = rgb565(180, 90, 255);
     } else if (hourOfDay >= 21 || hourOfDay < 6) { // Night: Bioluminescent glow
-        fishCol   = rgb565(120, 255, 210);
+        fishCol   = rgb565(90, 255, 200);
+        finCol    = rgb565(0, 180, 255);
+        accentCol = rgb565(255, 140, 255);
         bubbleCol = rgb565(100, 140, 255);
         weedCol   = rgb565(0, 160, 140);
     }
 
-    // Subtle glowing bottom horizon
-    cv.drawFastHLine(16, 236, 208, rgb565(0, 60, 80));
+    // Subtle glowing seabed horizon
+    cv.drawFastHLine(12, 236, 216, rgb565(0, 75, 95));
 
-    // Seaweed
-    drawSeaweed240(cv, 28, 44, nowMs, 0.0f, weedCol);
-    drawSeaweed240(cv, 42, 30, nowMs, 1.3f, weedCol);
-    drawSeaweed240(cv, 196, 48, nowMs, 2.2f, weedCol);
-    drawSeaweed240(cv, 210, 32, nowMs, 3.6f, weedCol);
+    // Background seaweed
+    drawSeaweed240(cv, 22, 52, nowMs, 0.0f, weedCol);
+    drawSeaweed240(cv, 36, 34, nowMs, 1.3f, weedCol);
+    drawSeaweed240(cv, 198, 56, nowMs, 2.2f, weedCol);
+    drawSeaweed240(cv, 214, 36, nowMs, 3.6f, weedCol);
 
     // Rising bubbles
     for (int i = 0; i < AquariumEngine::MAX_BUBBLES; ++i) {
@@ -64,6 +221,9 @@ inline void renderAquariumMode(LGFX_Sprite& cv, AquariumEngine& aq, uint32_t now
         cv.drawPixel(bx - r / 2, by - r / 2, TFT_WHITE);
     }
 
+    // Pulsing bioluminescent jellyfish
+    drawJellyfish(cv, nowMs);
+
     // Falling food flakes (glowing orange/gold)
     for (int i = 0; i < AquariumEngine::MAX_FOOD; ++i) {
         if (!aq.foods[i].active) continue;
@@ -73,25 +233,16 @@ inline void renderAquariumMode(LGFX_Sprite& cv, AquariumEngine& aq, uint32_t now
         cv.fillCircle(fx, fy, 1, TFT_WHITE);
     }
 
-    // ASCII Fish "Teo" (crisp size 2 neon text + subtle glow shadow)
+    // Sinuous articulated swimming fish "Teo"
     bool chomping = (nowMs < aq.fish.eatAnimUntilMs);
-    const char* fishStr = aq.fish.facingRight
-                              ? (chomping ? "><(((O>" : "><(((o>")
-                              : (chomping ? "<O)))><" : "<o)))><");
+    float speedMag = sqrtf(aq.fish.vx * aq.fish.vx + aq.fish.vy * aq.fish.vy);
+    float fx = constrain(aq.fish.x * 239.0f, 34.0f, 206.0f);
+    float fy = constrain(aq.fish.y * 239.0f, 36.0f, 196.0f);
+    drawSinuousFish(cv, fx, fy, aq.fish.facingRight, chomping, nowMs,
+                    chomping ? rgb565(255, 250, 120) : fishCol, finCol, accentCol, speedMag);
 
-    cv.setTextSize(2);
-    int fw = strlen(fishStr) * 12;
-    int fx = (int)(aq.fish.x * 239.0f) - fw / 2;
-    int fy = (int)(aq.fish.y * 239.0f) - 8;
-    fx = constrain(fx, 4, 236 - fw);
-
-    cv.setTextColor(rgb565(0, 80, 100));
-    cv.setCursor(fx + 1, fy + 1);
-    cv.print(fishStr);
-
-    cv.setTextColor(chomping ? rgb565(255, 255, 120) : fishCol);
-    cv.setCursor(fx, fy);
-    cv.print(fishStr);
+    // Cute scuttling crab along the bottom seabed
+    drawCrab(cv, nowMs);
 }
 
 // =============================================================================
