@@ -244,17 +244,19 @@ enum class HoloMode : uint8_t {
     EMO_EYES   = 1,
     VISUALIZER = 2,
     NIXIE      = 3,
-    REACTOR_3D = 4,
-    MODE_COUNT = 5
+    GALAXY     = 4,
+    POMODORO   = 5,
+    MODE_COUNT = 6
 };
 
-const char* MODE_NAMES[] = {"AQUARIUM", "TEO EYES", "VISUALIZER", "NIXIE CLOCK", "REACTOR 3D"};
+const char* MODE_NAMES[] = {"AQUARIUM", "TEO EYES", "VISUALIZER", "NIXIE CLOCK", "GALAXY 3D", "POMODORO"};
 
 HoloMode currentMode = HoloMode::AQUARIUM;
 AquariumEngine aquarium;
 EyeState eyeState;
 VisualizerState visState;
-int reactorTheme = 0;
+PomodoroState pomoState;
+int galaxyTheme = 0;
 bool mirrorMode = false;
 bool ntpSynced = false;
 
@@ -324,9 +326,15 @@ void handleShortPress() {
         case HoloMode::NIXIE:
             playChirp(880.0f, 40, 0.12f);
             break;
-        case HoloMode::REACTOR_3D:
-            reactorTheme = (reactorTheme + 1) % 4;
+        case HoloMode::GALAXY:
+            galaxyTheme = (galaxyTheme + 1) % 4;
             playChirp(1046.5f, 45, 0.14f);
+            break;
+        case HoloMode::POMODORO:
+            pomoState.running = !pomoState.running;
+            pomoState.lastTickMs = nowMs;
+            showToast(pomoState.running ? "START" : "PAUSE", 700);
+            playChirp(pomoState.running ? 1174.66f : 659.25f, 65, 0.18f);
             break;
         default:
             break;
@@ -476,6 +484,7 @@ void loop() {
         updateVisualizerFromMic(visState, dt);
     }
     aquarium.update(dt, nowMs);
+    updatePomodoroState(pomoState, nowMs);
 
     // Draw frame to off-screen sprite (zero flicker!)
     canvas.fillSprite(TFT_BLACK);
@@ -493,8 +502,11 @@ void loop() {
         case HoloMode::NIXIE:
             renderNixieClockMode(canvas, nowMs, ntpSynced);
             break;
-        case HoloMode::REACTOR_3D:
-            renderReactor3DMode(canvas, nowMs, reactorTheme);
+        case HoloMode::GALAXY:
+            renderGalaxyMode(canvas, nowMs, galaxyTheme);
+            break;
+        case HoloMode::POMODORO:
+            renderPomodoroMode(canvas, pomoState, nowMs);
             break;
         default:
             break;

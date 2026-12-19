@@ -461,80 +461,157 @@ inline void renderNixieClockMode(LGFX_Sprite& cv, uint32_t nowMs, bool ntpSynced
 }
 
 // =============================================================================
-// MODE 4: 3D WIREFRAME GLOBE / ARC REACTOR (SCI-FI HOLOGRAM)
+// MODE 4: AESTHETIC 3D NEON GALAXY VORTEX (Depth-shaded floating particles)
 // =============================================================================
-inline void renderReactor3DMode(LGFX_Sprite& cv, uint32_t nowMs, int themeIdx) {
-    // Color themes toggled by EC11 click
-    static const uint16_t PRIMARY[4]   = {rgb565(0, 235, 255), rgb565(255, 80, 180), rgb565(80, 255, 130), rgb565(255, 175, 40)};
-    static const uint16_t SECONDARY[4] = {rgb565(0, 95, 150),  rgb565(120, 25, 95),  rgb565(20, 100, 55),  rgb565(130, 60, 10)};
-    uint16_t cMain = PRIMARY[themeIdx % 4];
-    uint16_t cDim  = SECONDARY[themeIdx % 4];
-
-    int cx = 120, cy = 120;
-    float t = nowMs * 0.001f;
-
-    // 1. Outer counter-rotating Arc Reactor segmented ring
-    cv.drawCircle(cx, cy, 98, cDim);
-    for (int i = 0; i < 8; ++i) {
-        float a0 = (i * 45.0f) + t * 28.0f;
-        cv.drawArc(cx, cy, 93, 87, a0, a0 + 26.0f, cMain);
-    }
-
-    // 2. True 3D rotating wireframe sphere (latitude + longitude lines)
-    float rotY = t * 0.9f;
-    float rotX = 0.45f + sinf(t * 0.4f) * 0.25f;
-    float cosY = cosf(rotY), sinY = sinf(rotY);
-    float cosX = cosf(rotX), sinX = sinf(rotX);
-    float R = 64.0f;
-
-    auto project = [&](float x, float y, float z, int& sx, int& sy, float& outZ) {
-        // Rotate around Y
-        float x1 = x * cosY + z * sinY;
-        float z1 = -x * sinY + z * cosY;
-        // Rotate around X
-        float y2 = y * cosX - z1 * sinX;
-        float z2 = y * sinX + z1 * cosX;
-        float persp = 220.0f / (220.0f - z2);
-        sx = cx + (int)(x1 * persp);
-        sy = cy + (int)(y2 * persp);
-        outZ = z2;
+inline void renderGalaxyMode(LGFX_Sprite& cv, uint32_t nowMs, int themeIdx) {
+    struct Palette { uint8_t r1, g1, b1; uint8_t r2, g2, b2; };
+    static const Palette PALS[4] = {
+        {0, 240, 255,   150, 70, 255},   // Cyber Cyan -> Violet
+        {255, 110, 190, 100, 180, 255},  // Sakura Pink -> Sky Blue
+        {70, 255, 160,  0, 170, 255},    // Aurora Mint -> Ocean
+        {255, 180, 50,  255, 70, 100},   // Solar Gold -> Crimson
     };
+    const Palette& p = PALS[themeIdx % 4];
+    int cx = 120, cy = 120;
+    float t = nowMs * 0.00055f;
 
-    // Latitude rings
-    for (int lat = -60; lat <= 60; lat += 30) {
-        float phi = lat * PI / 180.0f;
-        float rLat = R * cosf(phi);
-        float y = R * sinf(phi);
-        int px0 = 0, py0 = 0; float pz0 = 0;
-        for (int s = 0; s <= 24; ++s) {
-            float th = (s * 2.0f * PI) / 24.0f;
-            int sx, sy; float sz;
-            project(rLat * cosf(th), y, rLat * sinf(th), sx, sy, sz);
-            if (s > 0) cv.drawLine(px0, py0, sx, sy, (sz > 0) ? cMain : cDim);
-            px0 = sx; py0 = sy; pz0 = sz;
+    // Gentle glowing central singularity halo (concentric soft rings)
+    float breathe = 1.0f + 0.14f * sinf(nowMs * 0.003f);
+    cv.drawCircle(cx, cy, (int)(16 * breathe), rgb565(p.r1 / 3, p.g1 / 3, p.b1 / 3));
+    cv.fillCircle(cx, cy, (int)(9 * breathe), rgb565(p.r1, p.g1, p.b1));
+    cv.fillCircle(cx, cy, (int)(4 * breathe), TFT_WHITE);
+
+    // 3 spiral arms x 26 glowing stars orbiting in tilted 3D plane
+    constexpr int ARMS = 3;
+    constexpr int PER_ARM = 26;
+    float tilt = 0.72f + sinf(t * 0.45f) * 0.18f;
+    float cosTilt = cosf(tilt), sinTilt = sinf(tilt);
+
+    for (int arm = 0; arm < ARMS; ++arm) {
+        float armBase = arm * (2.0f * PI / ARMS);
+        for (int i = 1; i <= PER_ARM; ++i) {
+            float u = (float)i / PER_ARM;           // 0.04 .. 1.0 (inner -> outer)
+            float rad = 14.0f + u * 96.0f;
+            float ang = armBase + u * 3.4f - t * (2.0f - u * 0.9f);
+
+            float x3 = cosf(ang) * rad;
+            float y3 = sinf(ang) * rad * cosTilt;
+            float z3 = sinf(ang) * rad * sinTilt;
+
+            float persp = 260.0f / (260.0f - z3);
+            int sx = cx + (int)(x3 * persp);
+            int sy = cy + (int)(y3 * persp);
+            if (sx < 2 || sx > 237 || sy < 2 || sy > 237) continue;
+
+            // Smooth color blend along arm + depth brightness
+            float bright = constrain(0.45f + (z3 / 110.0f) * 0.55f, 0.25f, 1.0f) * (1.0f - u * 0.35f);
+            uint8_t r = (uint8_t)((p.r1 * (1.0f - u) + p.r2 * u) * bright);
+            uint8_t g = (uint8_t)((p.g1 * (1.0f - u) + p.g2 * u) * bright);
+            uint8_t b = (uint8_t)((p.b1 * (1.0f - u) + p.b2 * u) * bright);
+            uint16_t col = rgb565(r, g, b);
+
+            int sz = (z3 > 25.0f && i % 3 == 0) ? 2 : 1;
+            if (sz == 2) {
+                cv.fillCircle(sx, sy, 2, col);
+                cv.drawPixel(sx, sy, TFT_WHITE);
+            } else {
+                cv.fillCircle(sx, sy, 1, col);
+            }
         }
-        (void)pz0;
+    }
+}
+
+// =============================================================================
+// MODE 5: AESTHETIC CIRCULAR POMODORO TIMER (25 min Focus / 5 min Break)
+// =============================================================================
+struct PomodoroState {
+    static constexpr uint32_t FOCUS_SEC = 25 * 60;
+    static constexpr uint32_t BREAK_SEC = 5 * 60;
+    bool running = false;
+    bool isBreak = false;
+    uint32_t remainingSec = FOCUS_SEC;
+    uint32_t lastTickMs = 0;
+    uint32_t cyclesDone = 0;
+    uint32_t alertUntilMs = 0;
+};
+
+inline void updatePomodoroState(PomodoroState& pm, uint32_t nowMs) {
+    if (!pm.running) {
+        pm.lastTickMs = nowMs;
+        return;
+    }
+    if (nowMs - pm.lastTickMs >= 1000) {
+        pm.lastTickMs += 1000;
+        if (pm.remainingSec > 0) pm.remainingSec--;
+        if (pm.remainingSec == 0) {
+            pm.alertUntilMs = nowMs + 4000;
+            if (!pm.isBreak) {
+                pm.cyclesDone++;
+                pm.isBreak = true;
+                pm.remainingSec = PomodoroState::BREAK_SEC;
+            } else {
+                pm.isBreak = false;
+                pm.remainingSec = PomodoroState::FOCUS_SEC;
+            }
+        }
+    }
+}
+
+inline void renderPomodoroMode(LGFX_Sprite& cv, const PomodoroState& pm, uint32_t nowMs) {
+    int cx = 120, cy = 120;
+    uint32_t total = pm.isBreak ? PomodoroState::BREAK_SEC : PomodoroState::FOCUS_SEC;
+    float progress = (float)(total - pm.remainingSec) / (float)total;
+
+    uint16_t accent = pm.isBreak ? rgb565(60, 235, 140) : rgb565(255, 110, 70);
+    uint16_t track  = rgb565(40, 32, 30);
+
+    // Subtle alert pulse when cycle completes
+    if (nowMs < pm.alertUntilMs && ((nowMs / 250) % 2 == 0)) {
+        accent = rgb565(255, 240, 120);
     }
 
-    // Longitude meridians
-    for (int lon = 0; lon < 6; ++lon) {
-        float th = (lon * PI) / 6.0f;
-        int px0 = 0, py0 = 0; float pz0 = 0;
-        for (int s = 0; s <= 24; ++s) {
-            float phi = (s * 2.0f * PI) / 24.0f;
-            float x = R * cosf(phi) * cosf(th);
-            float y = R * sinf(phi);
-            float z = R * cosf(phi) * sinf(th);
-            int sx, sy; float sz;
-            project(x, y, z, sx, sy, sz);
-            if (s > 0) cv.drawLine(px0, py0, sx, sy, (sz > 0) ? cMain : cDim);
-            px0 = sx; py0 = sy; pz0 = sz;
+    // Background track ring
+    cv.drawArc(cx, cy, 98, 86, 0, 360, track);
+
+    // Active progress arc starting from 12 o'clock (-90° == 270°)
+    float sweep = progress * 360.0f;
+    if (sweep > 1.0f) {
+        if (sweep <= 90.0f) {
+            cv.drawArc(cx, cy, 98, 86, 270.0f, 270.0f + sweep, accent);
+        } else {
+            cv.drawArc(cx, cy, 98, 86, 270.0f, 360.0f, accent);
+            cv.drawArc(cx, cy, 98, 86, 0.0f, sweep - 90.0f, accent);
         }
-        (void)pz0;
     }
 
-    // Glowing reactor core pulse
-    float coreR = 11.0f + 3.0f * sinf(t * 4.0f);
-    cv.fillCircle(cx, cy, (int)coreR, cMain);
-    cv.fillCircle(cx, cy, (int)(coreR * 0.5f), TFT_WHITE);
+    // Top badge
+    const char* label = pm.isBreak ? "BREAK" : "FOCUS";
+    cv.setTextSize(2);
+    cv.setTextColor(accent);
+    cv.setCursor(cx - (int)(strlen(label) * 6), 66);
+    cv.print(label);
+
+    // Centered crisp MM:SS countdown
+    char buf[12];
+    snprintf(buf, sizeof(buf), "%02lu:%02lu",
+             (unsigned long)(pm.remainingSec / 60),
+             (unsigned long)(pm.remainingSec % 60));
+    cv.setTextSize(4);
+    cv.setTextColor(TFT_WHITE);
+    cv.setCursor(cx - (int)(strlen(buf) * 12), 106);
+    cv.print(buf);
+
+    // Status line
+    const char* st = pm.running ? "RUNNING" : "PAUSED";
+    cv.setTextSize(1);
+    cv.setTextColor(pm.running ? rgb565(120, 255, 160) : rgb565(180, 180, 190));
+    cv.setCursor(cx - (int)(strlen(st) * 3), 152);
+    cv.print(st);
+
+    // Completed cycle dots (up to 4)
+    for (int i = 0; i < 4; ++i) {
+        int dx = cx - 24 + i * 16;
+        if (i < (int)(pm.cyclesDone % 5)) cv.fillCircle(dx, 174, 4, accent);
+        else cv.drawCircle(dx, 174, 4, rgb565(90, 90, 100));
+    }
 }
