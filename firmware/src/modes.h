@@ -45,8 +45,8 @@ inline void drawAsciiSeaweed(LGFX_Sprite& cv, int baseX, int rows, uint32_t nowM
 
 inline void drawAsciiSinuousFish(LGFX_Sprite& cv, float cx, float cy, bool facingRight, bool chomping,
                                  uint32_t nowMs, uint16_t fishCol, uint16_t finCol, uint16_t eyeCol,
-                                 float speedBoost) {
-    // Pure ASCII fish whose characters wave individually along a traveling sine wave!
+                                 float speedBoost, float scale = 1.6f, float phaseOffset = 0.0f) {
+    // Pure ASCII fish (~80% size) waving gently along a slow traveling sine wave
     // Facing right: > < ( ( ( ( o >
     // Facing left : < o ) ) ) ) > <
     const char charsR[8] = {'>', '<', '(', '(', '(', '(', chomping ? 'O' : 'o', '>'};
@@ -54,44 +54,37 @@ inline void drawAsciiSinuousFish(LGFX_Sprite& cv, float cx, float cy, bool facin
     const char* seq = facingRight ? charsR : charsL;
 
     constexpr int N = 8;
-    constexpr int charStep = 12; // Size 2 font is 12x16 px
+    float charStep = 6.0f * scale; // ~9.6px at scale 1.6 (80% of 12px!)
     float startX = cx - (N * charStep) / 2.0f;
-    float t = nowMs * (0.0085f + speedBoost * 0.008f);
+    float t = nowMs * (0.0038f + speedBoost * 0.003f) + phaseOffset;
 
-    cv.setTextSize(2);
+    cv.setTextSize(scale, scale);
     for (int i = 0; i < N; ++i) {
-        // Distance from head (0 at head, N-1 at tail) so tail whips more than head!
         int fromHead = facingRight ? (N - 1 - i) : i;
-        float amp = 1.6f + fromHead * fromHead * 0.24f;
-        float dy = sinf(t - fromHead * 0.72f) * amp;
+        float amp = (1.0f + fromHead * fromHead * 0.14f) * (scale / 1.6f);
+        float dy = sinf(t - fromHead * 0.65f) * amp;
 
         int px = (int)(startX + i * charStep);
-        int py = (int)(cy + dy) - 8;
+        int py = (int)(cy + dy) - (int)(4.0f * scale);
 
-        // Subtle color gradient: eye/head highlight, glowing cyan body, blue tail
         uint16_t col = fishCol;
-        if (fromHead == 1) col = eyeCol;         // Bright glowing eye 'o'/'O'
-        else if (fromHead >= 6) col = finCol;    // Flowing tail fin '><'
-
-        // Faint shadow for hologram depth
-        cv.setTextColor(rgb565(0, 50, 70));
-        cv.setCursor(px + 1, py + 1);
-        cv.print(seq[i]);
+        if (fromHead == 1) col = eyeCol;
+        else if (fromHead >= 6) col = finCol;
 
         cv.setTextColor(col);
         cv.setCursor(px, py);
         cv.print(seq[i]);
     }
+    cv.setTextSize(1);
 }
 
 inline void drawAsciiCrab(LGFX_Sprite& cv, uint32_t nowMs, uint16_t shellCol, uint16_t clawCol) {
-    float walkPhase = nowMs * 0.0007f;
+    float walkPhase = nowMs * 0.00045f;
     int cx = 120 + (int)(sinf(walkPhase) * 56.0f);
-    bool snap = ((nowMs / 450) % 2 == 0);
-    bool step = ((nowMs / 240) % 2 == 0);
+    bool snap = ((nowMs / 650) % 2 == 0);
+    bool step = ((nowMs / 350) % 2 == 0);
 
     cv.setTextSize(1);
-    // Row 1: Claws & eyes  (\/) (°_°) (\/)  or  (||) (^_^) (||)
     const char* row1 = snap ? "(\\/) (o_o) (\\/)" : "(||) (^_^) (||)";
     const char* row2 = step ? " /  [===]  \\ " : " |  [===]  | ";
     int w1 = strlen(row1) * 6;
@@ -106,66 +99,34 @@ inline void drawAsciiCrab(LGFX_Sprite& cv, uint32_t nowMs, uint16_t shellCol, ui
     cv.print(row2);
 }
 
-inline void drawAsciiJellyfish(LGFX_Sprite& cv, uint32_t nowMs, uint16_t bellCol, uint16_t tentCol) {
-    float t = nowMs * 0.001f;
-    float pulse = sinf(t * 2.3f);
-    int jx = 58 + (int)(sinf(t * 0.42f) * 26.0f);
-    int jy = 78 + (int)(sinf(t * 0.55f) * 20.0f) - (int)(max(0.0f, pulse) * 5.0f);
-    bool contracted = (pulse > 0.25f);
-
-    cv.setTextSize(1);
-    const char* topCap = contracted ? " .--."  : " .----.";
-    const char* bell   = contracted ? "( ~~ )" : "( ~~~~ )";
-    const char* skirt  = contracted ? " `~~'"  : " `~~~~'";
-
-    cv.setTextColor(rgb565(255, 195, 255));
-    cv.setCursor(jx - (int)(strlen(topCap) * 3), jy - 18);
-    cv.print(topCap);
-
-    cv.setTextColor(bellCol);
-    cv.setCursor(jx - (int)(strlen(bell) * 3), jy - 9);
-    cv.print(bell);
-
-    cv.setTextColor(tentCol);
-    cv.setCursor(jx - (int)(strlen(skirt) * 3), jy);
-    cv.print(skirt);
-
-    // 4 animated wavy ASCII tentacles
-    const char glyphs[4] = {'~', '(', ')', 's'};
-    for (int r = 1; r <= 4; ++r) {
-        for (int c = 0; c < 3; ++c) {
-            float sway = sinf(t * 3.8f - r * 0.9f + c * 1.3f);
-            int tx = jx - 10 + c * 10 + (int)(sway * (2.5f + r * 0.8f));
-            int ty = jy + r * 9;
-            char ch = (sway > 0.3f) ? ')' : ((sway < -0.3f) ? '(' : glyphs[(r + c) % 2]);
-            cv.setTextColor((r <= 2) ? bellCol : tentCol);
-            cv.setCursor(tx, ty);
-            cv.print(ch);
-        }
-    }
-}
-
 inline void renderAquariumMode(LGFX_Sprite& cv, AquariumEngine& aq, uint32_t nowMs, int hourOfDay) {
     // Dynamic color theme by time of day (pure #000000 background for prism)
-    uint16_t fishCol   = rgb565(0, 240, 255);
+    uint16_t fishCol   = rgb565(0, 240, 255);     // Fish 1 (Teo): Cyan
     uint16_t finCol    = rgb565(0, 150, 255);
     uint16_t eyeCol    = rgb565(255, 255, 140);
+
+    uint16_t fish2Col  = rgb565(255, 110, 185);   // Fish 2: Neon Coral Pink
+    uint16_t fin2Col   = rgb565(255, 65, 120);
+    uint16_t eye2Col   = rgb565(255, 240, 200);
+
     uint16_t bubbleCol = rgb565(90, 190, 255);
     uint16_t weedCol   = rgb565(0, 220, 110);
     uint16_t foodCol   = rgb565(255, 200, 40);
     uint16_t crabShell = rgb565(255, 85, 55);
     uint16_t crabClaw  = rgb565(255, 150, 70);
-    uint16_t jellBell  = rgb565(235, 95, 255);
-    uint16_t jellTent  = rgb565(165, 85, 255);
 
     if (hourOfDay >= 17 && hourOfDay < 20) {
-        fishCol = rgb565(255, 140, 60);
-        finCol  = rgb565(255, 70, 120);
-        weedCol = rgb565(190, 95, 255);
+        fishCol  = rgb565(255, 140, 60);
+        finCol   = rgb565(255, 70, 120);
+        fish2Col = rgb565(120, 230, 255);
+        fin2Col  = rgb565(60, 140, 255);
+        weedCol  = rgb565(190, 95, 255);
     } else if (hourOfDay >= 21 || hourOfDay < 6) {
-        fishCol = rgb565(100, 255, 210);
-        finCol  = rgb565(0, 175, 255);
-        weedCol = rgb565(0, 170, 145);
+        fishCol  = rgb565(100, 255, 210);
+        finCol   = rgb565(0, 175, 255);
+        fish2Col = rgb565(215, 130, 255);
+        fin2Col  = rgb565(140, 70, 255);
+        weedCol  = rgb565(0, 170, 145);
     }
 
     // Subtle ASCII seabed floor ~_~_~_
@@ -180,7 +141,7 @@ inline void renderAquariumMode(LGFX_Sprite& cv, AquariumEngine& aq, uint32_t now
     drawAsciiSeaweed(cv, 200, 4, nowMs, 2.3f, weedCol);
     drawAsciiSeaweed(cv, 216, 3, nowMs, 3.8f, weedCol);
 
-    // Rising ASCII bubbles ('o', 'O', '.')
+    // Rising ASCII bubbles ('o', '.')
     cv.setTextSize(1);
     cv.setTextColor(bubbleCol);
     for (int i = 0; i < AquariumEngine::MAX_BUBBLES; ++i) {
@@ -191,9 +152,6 @@ inline void renderAquariumMode(LGFX_Sprite& cv, AquariumEngine& aq, uint32_t now
         cv.setCursor(bx, by);
         cv.print(bch);
     }
-
-    // Pulsing ASCII jellyfish
-    drawAsciiJellyfish(cv, nowMs, jellBell, jellTent);
 
     // Falling ASCII food flakes ('*')
     cv.setTextSize(1);
@@ -206,13 +164,21 @@ inline void renderAquariumMode(LGFX_Sprite& cv, AquariumEngine& aq, uint32_t now
         cv.print('*');
     }
 
-    // Sinuous waving pure-ASCII fish "Teo"
+    // Companion Fish 2 (peaceful gentle cruiser in upper-mid zone, different color, ~75% scale)
+    float t2 = nowMs * 0.00028f;
+    float f2x = 120.0f + sinf(t2) * 70.0f;
+    float f2y = 72.0f + sinf(t2 * 1.9f) * 22.0f;
+    bool f2Right = (cosf(t2) >= 0.0f);
+    drawAsciiSinuousFish(cv, f2x, f2y, f2Right, false, nowMs,
+                         fish2Col, fin2Col, eye2Col, 0.05f, 1.45f, 2.3f);
+
+    // Main Fish "Teo" (~80% scale, constant color even when eating!)
     bool chomping = (nowMs < aq.fish.eatAnimUntilMs);
     float speedMag = sqrtf(aq.fish.vx * aq.fish.vx + aq.fish.vy * aq.fish.vy);
-    float fx = constrain(aq.fish.x * 239.0f, 52.0f, 188.0f);
+    float fx = constrain(aq.fish.x * 239.0f, 44.0f, 196.0f);
     float fy = constrain(aq.fish.y * 239.0f, 36.0f, 192.0f);
     drawAsciiSinuousFish(cv, fx, fy, aq.fish.facingRight, chomping, nowMs,
-                         chomping ? rgb565(255, 255, 130) : fishCol, finCol, eyeCol, speedMag);
+                         fishCol, finCol, eyeCol, speedMag, 1.60f, 0.0f);
 
     // Scuttling ASCII crab along seabed
     drawAsciiCrab(cv, nowMs, crabShell, crabClaw);

@@ -94,13 +94,13 @@ public:
             }
         }
 
-        // 2. Fish AI: chase nearest food flake, else wander peacefully across mid/upper tank
+        // 2. Fish AI: gentle, calm swimming; speeds up modestly when chasing food
         int nearestFood = findNearestFood();
-        float maxSpeed = 0.24f;
+        float maxSpeed = 0.11f;
         if (nearestFood >= 0) {
             fish.targetX = foods[nearestFood].x;
             fish.targetY = foods[nearestFood].y;
-            maxSpeed = 0.75f; // Dash fast to eat!
+            maxSpeed = 0.30f;
         } else if (nowMs >= fish.nextWanderMs ||
                    (fabsf(fish.targetX - fish.x) < 0.05f && fabsf(fish.targetY - fish.y) < 0.05f)) {
             pickNewWanderTarget(nowMs);
@@ -113,13 +113,13 @@ public:
         if (dist > 0.005f) {
             float desiredVx = (dx / dist) * maxSpeed;
             float desiredVy = (dy / dist) * maxSpeed;
-            float blend = (nearestFood >= 0) ? 10.0f : 3.0f;
+            float blend = (nearestFood >= 0) ? 5.0f : 1.6f;
             fish.vx += (desiredVx - fish.vx) * min(1.0f, blend * dt);
             fish.vy += (desiredVy - fish.vy) * min(1.0f, blend * dt);
         }
 
         fish.x += fish.vx * dt;
-        fish.y += fish.vy * dt + sinf(nowMs * 0.005f) * 0.015f * dt;
+        fish.y += fish.vy * dt + sinf(nowMs * 0.003f) * 0.010f * dt;
         fish.x = constrain(fish.x, 0.16f, 0.84f);
         fish.y = constrain(fish.y, 0.14f, 0.72f);
 
