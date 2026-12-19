@@ -1,0 +1,13 @@
+# PlatformIO build & cache
+firmware/.pio/
+firmware/.vscode/
+
+# Secrets (NEVER commit Wi-Fi passwords or API keys!)
+firmware/include/secrets.h
+.env
+
+# Python / OS artifacts
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
