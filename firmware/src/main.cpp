@@ -1,26 +1,31 @@
 /**
- * HoloCube "Teo" — Milestone 1B: Hardware Bring-Up + Local Web Audio Lab
+ * HoloCube "Teo" — Milestone 2 (v0.2): Full-Color 240x240 Desktop Hologram Suite
  *
- * Exposes a local web UI + HTTP endpoints for automated acoustic testing:
- *  - GET  /         : Web dashboard (play test melody, record & play back mic WAV, live stats)
- *  - GET  /beep     : Plays 3-note chime on MAX98357A + 3525 speaker
- *  - GET  /rec.wav  : Records 2.0s of 16kHz 16-bit PCM from INMP441 and returns WAV file
- *  - POST /play     : Receives raw 16kHz 16-bit mono PCM (or WAV) and plays it on speaker
- *  - GET  /diag     : Returns JSON with raw INMP441 sample stats, EC11, and 49E readings
+ * Controls (EC11 Front-Right Rotary Encoder):
+ *  - Turn Left / Right : Cycle modes (Aquarium -> Emo Eyes -> Music Visualizer -> Nixie Clock -> 3D Reactor)
+ *  - Short Press       : Context action (Feed Teo / Heart Eyes / Visualizer Style / Cycle 3D Color)
+ *  - Long Press (0.8s) : Toggle Prism Mirror Mode (Horizontal Flip for 30mm beam-splitter prism, saved!)
+ *
+ * Optional Magnet Interaction (49E Linear Hall Sensor on GPIO 6 when soldered):
+ *  - North pole (+)    : Feed fish (in Aquarium) / Trigger Heart Eyes (in Emo Eyes)
+ *  - South pole (-)    : Trigger Heart Eyes / Cycle next mode
  */
 
 #include <Arduino.h>
 #include <WiFi.h>
-#include <WebServer.h>
+#include <Preferences.h>
 #include <LovyanGFX.hpp>
 #include <driver/i2s.h>
+#include <time.h>
 #include <math.h>
 
 #include "pins.h"
 #include "secrets.h"
+#include "aquarium_engine.h"
+#include "modes.h"
 
 // =============================================================================
-// 1. LOVYANGFX ST7789 240x240 CONFIGURATION
+// 1. LOVYANGFX ST7789 240x240 (Supports live horizontal Mirror flip for prism!)
 // =============================================================================
 class HoloDisplay : public lgfx::LGFX_Device {
     lgfx::Panel_ST7789 _panel;
@@ -32,7 +37,7 @@ public:
         {
             auto cfg = _bus.config();
             cfg.spi_host    = SPI2_HOST;
-            cfg.spi_mode    = 3;
+            cfg.spi_mode    = 3;          // Required when CS is tied to GND
             cfg.freq_write  = 40000000;
             cfg.freq_read   = 16000000;
             cfg.spi_3wire   = true;
@@ -74,11 +79,10 @@ public:
 
 HoloDisplay lcd;
 LGFX_Sprite canvas(&lcd);
-WebServer server(80);
-String ipStr = "Connecting...";
+Preferences prefs;
 
 // =============================================================================
-// 2. AUDIO ENGINE (I2S0 = INMP441 Mic, I2S1 = MAX98357A Speaker)
+// 2. AUDIO SUBSYSTEM (I2S0 = INMP441 Mic, I2S1 = MAX98357A Speaker)
 // =============================================================================
 constexpr int AUDIO_SR = 16000;
 
@@ -90,7 +94,7 @@ void initAudio() {
         .channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT,
         .communication_format = I2S_COMM_FORMAT_STAND_I2S,
         .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
-        .dma_buf_count = 6,
+        .dma_buf_count = 4,
         .dma_buf_len = 256,
         .use_apll = false,
         .tx_desc_auto_clear = true,
@@ -112,8 +116,8 @@ void initAudio() {
         .channel_format = I2S_CHANNEL_FMT_ONLY_LEFT,
         .communication_format = I2S_COMM_FORMAT_STAND_I2S,
         .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
-        .dma_buf_count = 6,
-        .dma_buf_len = 256,
+        .dma_buf_count = 4,
+        .dma_buf_len = 128,
         .use_apll = false,
         .tx_desc_auto_clear = false,
         .fixed_mclk = 0
@@ -128,68 +132,171 @@ void initAudio() {
     i2s_set_pin(I2S_NUM_0, &micPins);
 }
 
-void playTone(float freqHz, int durationMs, float amplitude = 0.35f) {
-    int totalFrames = (AUDIO_SR * durationMs) / 1000;
+void playChirp(float freqHz, int ms, float amp = 0.22f) {
+    int frames = (AUDIO_SR * ms) / 1000;
     int16_t buf[256];
     int sent = 0;
-    while (sent < totalFrames) {
-        int frames = min(128, totalFrames - sent);
-        for (int i = 0; i < frames; ++i) {
+    while (sent < frames) {
+        int n = min(128, frames - sent);
+        for (int i = 0; i < n; ++i) {
             float t = (float)(sent + i) / AUDIO_SR;
             float env = 1.0f;
-            if (sent + i < 80) env = (float)(sent + i) / 80.0f;
-            else if (totalFrames - (sent + i) < 80) env = (float)(totalFrames - (sent + i)) / 80.0f;
-            int16_t s = (int16_t)(sinf(2.0f * PI * freqHz * t) * 32767.0f * amplitude * env);
-            buf[2 * i]     = s;
+            if (sent + i < 64) env = (float)(sent + i) / 64.0f;
+            else if (frames - (sent + i) < 64) env = (float)(frames - (sent + i)) / 64.0f;
+            int16_t s = (int16_t)(sinf(2.0f * PI * freqHz * t) * 32767.0f * amp * env);
+            buf[2 * i] = s;
             buf[2 * i + 1] = s;
         }
-        size_t written = 0;
-        i2s_write(I2S_NUM_1, buf, frames * 2 * sizeof(int16_t), &written, pdMS_TO_TICKS(100));
-        sent += frames;
+        size_t bw = 0;
+        i2s_write(I2S_NUM_1, buf, n * 2 * sizeof(int16_t), &bw, pdMS_TO_TICKS(50));
+        sent += n;
     }
     memset(buf, 0, sizeof(buf));
-    size_t written = 0;
-    for (int k = 0; k < 4; ++k) {
-        i2s_write(I2S_NUM_1, buf, sizeof(buf), &written, pdMS_TO_TICKS(100));
-    }
+    size_t bw = 0;
+    i2s_write(I2S_NUM_1, buf, sizeof(buf), &bw, pdMS_TO_TICKS(50));
 }
 
-void playMonoPcm16(const int16_t* pcm, size_t numSamples) {
-    int16_t stereo[256];
-    size_t idx = 0;
-    while (idx < numSamples) {
-        size_t frames = min((size_t)128, numSamples - idx);
-        for (size_t i = 0; i < frames; ++i) {
-            stereo[2 * i]     = pcm[idx + i];
-            stereo[2 * i + 1] = pcm[idx + i];
+// Fast 128-point radix-2 FFT for real-time 16-band INMP441 visualizer
+constexpr int FFT_N = 128;
+float vReal[FFT_N], vImag[FFT_N];
+
+void computeFFT128() {
+    // Bit-reversal permutation
+    int j = 0;
+    for (int i = 0; i < FFT_N - 1; ++i) {
+        if (i < j) {
+            float tr = vReal[i]; vReal[i] = vReal[j]; vReal[j] = tr;
+            float ti = vImag[i]; vImag[i] = vImag[j]; vImag[j] = ti;
         }
-        size_t written = 0;
-        i2s_write(I2S_NUM_1, stereo, frames * 2 * sizeof(int16_t), &written, pdMS_TO_TICKS(100));
-        idx += frames;
+        int k = FFT_N >> 1;
+        while (k <= j) { j -= k; k >>= 1; }
+        j += k;
     }
-    memset(stereo, 0, sizeof(stereo));
-    size_t written = 0;
-    for (int k = 0; k < 4; ++k) {
-        i2s_write(I2S_NUM_1, stereo, sizeof(stereo), &written, pdMS_TO_TICKS(100));
+    // Butterfly stages
+    for (int len = 2; len <= FFT_N; len <<= 1) {
+        float ang = -2.0f * PI / len;
+        float wlenR = cosf(ang), wlenI = sinf(ang);
+        for (int i = 0; i < FFT_N; i += len) {
+            float wr = 1.0f, wi = 0.0f;
+            for (int k = 0; k < len / 2; ++k) {
+                int u = i + k, v = u + len / 2;
+                float tr = wr * vReal[v] - wi * vImag[v];
+                float ti = wr * vImag[v] + wi * vReal[v];
+                vReal[v] = vReal[u] - tr;
+                vImag[v] = vImag[u] - ti;
+                vReal[u] += tr;
+                vImag[u] += ti;
+                float nextWr = wr * wlenR - wi * wlenI;
+                wi = wr * wlenI + wi * wlenR;
+                wr = nextWr;
+            }
+        }
+    }
+}
+
+void updateVisualizerFromMic(VisualizerState& vs, float dt) {
+    int32_t raw[FFT_N];
+    size_t br = 0;
+    if (i2s_read(I2S_NUM_0, raw, sizeof(raw), &br, pdMS_TO_TICKS(15)) != ESP_OK || br < sizeof(raw)) {
+        return;
+    }
+
+    // DC removal + Hann window
+    float mean = 0.0f;
+    for (int i = 0; i < FFT_N; ++i) mean += (float)(raw[i] >> 14);
+    mean /= FFT_N;
+
+    for (int i = 0; i < FFT_N; ++i) {
+        float w = 0.5f * (1.0f - cosf(2.0f * PI * i / (FFT_N - 1)));
+        vReal[i] = ((float)(raw[i] >> 14) - mean) * w;
+        vImag[i] = 0.0f;
+    }
+
+    computeFFT128();
+
+    // Group 60 useful frequency bins (skip bins 0..2 = 0..375Hz DC/fan rumble!) into 16 bands
+    for (int b = 0; b < VisualizerState::NUM_BANDS; ++b) {
+        int startBin = 3 + b * 3;
+        float magSum = 0.0f;
+        for (int k = 0; k < 3; ++k) {
+            int idx = startBin + k;
+            magSum += sqrtf(vReal[idx] * vReal[idx] + vImag[idx] * vImag[idx]);
+        }
+        float val = (magSum / 3.0f) / 14000.0f;
+        // Soft noise gate so quiet room fan stays calm
+        if (val < 0.06f) val = 0.0f;
+        val = constrain(val, 0.0f, 1.0f);
+
+        // Smooth attack / gentle fall
+        if (val > vs.levels[b]) vs.levels[b] += (val - vs.levels[b]) * min(1.0f, 22.0f * dt);
+        else                    vs.levels[b] += (val - vs.levels[b]) * min(1.0f, 7.0f * dt);
+
+        if (vs.levels[b] > vs.peaks[b]) vs.peaks[b] = vs.levels[b];
+        else                            vs.peaks[b] = max(0.0f, vs.peaks[b] - 0.55f * dt);
     }
 }
 
 // =============================================================================
-// 3. ENCODER & HALL SENSOR STATE
+// 3. STATE, ENCODER, HALL & PRISM MIRROR
 // =============================================================================
-volatile int32_t encCount = 0;
+enum class HoloMode : uint8_t {
+    AQUARIUM   = 0,
+    EMO_EYES   = 1,
+    VISUALIZER = 2,
+    NIXIE      = 3,
+    REACTOR_3D = 4,
+    MODE_COUNT = 5
+};
+
+const char* MODE_NAMES[] = {"AQUARIUM", "TEO EYES", "VISUALIZER", "NIXIE CLOCK", "REACTOR 3D"};
+
+HoloMode currentMode = HoloMode::AQUARIUM;
+AquariumEngine aquarium;
+EyeState eyeState;
+VisualizerState visState;
+int reactorTheme = 0;
+bool mirrorMode = false;
+bool ntpSynced = false;
+
+volatile int32_t encRaw = 0;
 volatile uint8_t encPrev = 0;
+int32_t lastEncDetent = 0;
+
+bool swLast = HIGH;
+uint32_t swDownMs = 0;
+bool swLongDone = false;
+
+// Optional 49E Hall sensor (auto-skips triggers if sensor isn't soldered yet)
 int hallBaseline = 2048;
-bool lastSwState = HIGH;
-int clickCount = 0;
-int lastMicLvl = 0;
+bool hallEnabled = false;
+uint32_t lastHallTrigMs = 0;
+
+uint32_t toastUntilMs = 0;
+const char* toastText = "";
+uint32_t lastFrameMs = 0;
 
 void IRAM_ATTR onEncoderISR() {
     uint8_t cur = (digitalRead(PIN_ENC_A) << 1) | digitalRead(PIN_ENC_B);
     uint8_t comb = (encPrev << 2) | cur;
-    if (comb == 0b1101 || comb == 0b0100 || comb == 0b0010 || comb == 0b1011) encCount++;
-    if (comb == 0b1110 || comb == 0b0111 || comb == 0b0001 || comb == 0b1000) encCount--;
+    if (comb == 0b1101 || comb == 0b0100 || comb == 0b0010 || comb == 0b1011) encRaw++;
+    if (comb == 0b1110 || comb == 0b0111 || comb == 0b0001 || comb == 0b1000) encRaw--;
     encPrev = cur;
+}
+
+void showToast(const char* text, uint32_t durationMs = 1100) {
+    toastText = text;
+    toastUntilMs = millis() + durationMs;
+}
+
+void applyMirrorSetting() {
+    // LovyanGFX rotations 0..3 = normal, 4..7 = horizontally mirrored for Pepper's Ghost prism!
+    lcd.setRotation(mirrorMode ? 4 : 0);
+}
+
+int currentHour() {
+    struct tm ti;
+    if (ntpSynced && getLocalTime(&ti, 1)) return ti.tm_hour;
+    return 14; // Default crisp daylight theme before NTP sync
 }
 
 int readHallAvg() {
@@ -198,205 +305,112 @@ int readHallAvg() {
     return sum / 8;
 }
 
-int readMicLevel(int32_t* outRawMin = nullptr, int32_t* outRawMax = nullptr, int32_t* outMean = nullptr) {
-    int32_t samples[256];
-    size_t bytesRead = 0;
-    if (i2s_read(I2S_NUM_0, samples, sizeof(samples), &bytesRead, pdMS_TO_TICKS(20)) != ESP_OK || bytesRead == 0) {
-        return 0;
+void handleShortPress() {
+    uint32_t nowMs = millis();
+    switch (currentMode) {
+        case HoloMode::AQUARIUM:
+            aquarium.dropFood(6);
+            playChirp(1174.66f, 55, 0.16f);
+            break;
+        case HoloMode::EMO_EYES:
+            eyeState.loveUntilMs = nowMs + 2200;
+            playChirp(1318.51f, 70, 0.16f);
+            break;
+        case HoloMode::VISUALIZER:
+            visState.style = (visState.style + 1) % 2;
+            showToast(visState.style == 0 ? "BARS" : "RING", 800);
+            playChirp(987.77f, 45, 0.14f);
+            break;
+        case HoloMode::NIXIE:
+            playChirp(880.0f, 40, 0.12f);
+            break;
+        case HoloMode::REACTOR_3D:
+            reactorTheme = (reactorTheme + 1) % 4;
+            playChirp(1046.5f, 45, 0.14f);
+            break;
+        default:
+            break;
     }
-    int count = bytesRead / sizeof(int32_t);
-    int64_t mean = 0;
-    int32_t rmin = INT32_MAX, rmax = INT32_MIN;
-    for (int i = 0; i < count; ++i) {
-        int32_t v = samples[i] >> 14; // Top 18 bits of 32-bit I2S frame
-        mean += v;
-        if (v < rmin) rmin = v;
-        if (v > rmax) rmax = v;
-    }
-    mean /= count;
-    int64_t acSum = 0;
-    for (int i = 0; i < count; ++i) {
-        acSum += abs((samples[i] >> 14) - (int32_t)mean);
-    }
-    if (outRawMin) *outRawMin = rmin;
-    if (outRawMax) *outRawMax = rmax;
-    if (outMean)   *outMean   = (int32_t)mean;
-    return constrain((int)(acSum / count) / 10, 0, 100);
 }
 
-// =============================================================================
-// 4. WEB AUDIO DIAGNOSTIC LAB
-// =============================================================================
-const char INDEX_HTML[] PROGMEM = R"rawliteral(
-<!DOCTYPE html><html lang="vi"><head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>HoloCube Audio Debug Lab</title>
-<style>
-  body{font-family:system-ui,sans-serif;background:#0b1120;color:#e2e8f0;padding:20px;max-width:640px;margin:0 auto}
-  h2{color:#38bdf8;text-align:center}
-  .card{background:#1e293b;border:1px solid #334155;border-radius:14px;padding:16px;margin-bottom:14px}
-  button{padding:11px 16px;margin:5px;border:0;border-radius:10px;font-weight:700;cursor:pointer;font-size:14px}
-  .b1{background:#f59e0b;color:#0f172a} .b2{background:#22c55e;color:#0f172a} .b3{background:#38bdf8;color:#0f172a}
-  pre{background:#0f172a;padding:12px;border-radius:10px;overflow:auto;font-size:13px;color:#34d399}
-  audio{width:100%;margin-top:10px}
-</style></head><body>
-<h2>HoloCube — Phòng Lab Test Loa &amp; Mic</h2>
-<div class="card">
-  <button class="b1" onclick="fetch('/beep')">1. Phát nhạc Đô-Mi-Son (Test Loa)</button>
-  <button class="b2" onclick="recMic()">2. Thu âm 2 giây từ INMP441 &amp; Nghe lại</button>
-  <button class="b3" onclick="checkDiag()">3. Đọc thông số thô Mic / EC11 / 49E</button>
-  <audio id="player" controls></audio>
-</div>
-<div class="card">
-  <pre id="log">Sẵn sàng test...</pre>
-</div>
-<script>
-async function recMic(){
-  document.getElementById('log').innerText = 'Đang thu âm 2 giây từ Mic INMP441... hãy nói vào mic!';
-  const p = document.getElementById('player');
-  p.src = '/rec.wav?t=' + Date.now();
-  p.load();
-  p.onloadeddata = () => {
-    document.getElementById('log').innerText = 'Thu xong! Bấm nút Play ở trên để nghe lại giọng bạn.';
-  };
-}
-async function checkDiag(){
-  const r = await fetch('/diag');
-  document.getElementById('log').innerText = JSON.stringify(await r.json(), null, 2);
-}
-</script></body></html>
-)rawliteral";
-
-void writeWavHeader(uint8_t* hdr, uint32_t dataBytes) {
-    uint32_t fileSize = dataBytes + 36;
-    uint32_t byteRate = AUDIO_SR * 2;
-    memcpy(hdr, "RIFF", 4);
-    memcpy(hdr + 4, &fileSize, 4);
-    memcpy(hdr + 8, "WAVEfmt ", 8);
-    uint32_t fmtLen = 16; uint16_t fmt = 1, ch = 1, align = 2, bps = 16;
-    uint32_t sr = AUDIO_SR;
-    memcpy(hdr + 16, &fmtLen, 4);
-    memcpy(hdr + 20, &fmt, 2);
-    memcpy(hdr + 22, &ch, 2);
-    memcpy(hdr + 24, &sr, 4);
-    memcpy(hdr + 28, &byteRate, 4);
-    memcpy(hdr + 32, &align, 2);
-    memcpy(hdr + 34, &bps, 2);
-    memcpy(hdr + 36, "data", 4);
-    memcpy(hdr + 40, &dataBytes, 4);
-}
-
-void handleRecWav() {
-    // Record 2.0 seconds (32000 samples = 64KB) in PSRAM
-    constexpr size_t N = AUDIO_SR * 2;
-    int16_t* pcm = (int16_t*)ps_malloc(N * sizeof(int16_t));
-    if (!pcm) {
-        server.send(500, "text/plain", "PSRAM alloc failed");
-        return;
+void handleEncoderAndHall(uint32_t nowMs) {
+    // 1. Rotary turn -> cycle modes
+    int32_t detent = encRaw / 4;
+    if (detent != lastEncDetent) {
+        int dir = (detent > lastEncDetent) ? 1 : -1;
+        lastEncDetent = detent;
+        int m = ((int)currentMode + dir + (int)HoloMode::MODE_COUNT) % (int)HoloMode::MODE_COUNT;
+        currentMode = (HoloMode)m;
+        showToast(MODE_NAMES[m], 900);
+        playChirp(dir > 0 ? 784.0f : 659.25f, 35, 0.12f);
     }
 
-    // Flush stale DMA buffers
-    int32_t raw[256];
-    size_t br = 0;
-    for (int k = 0; k < 4; ++k) i2s_read(I2S_NUM_0, raw, sizeof(raw), &br, pdMS_TO_TICKS(20));
-
-    // Optional: if ?tone=1 is passed, play a 1000Hz tone on speaker DURING recording for acoustic loopback!
-    bool playRefTone = server.hasArg("tone") && server.arg("tone") == "1";
-    int16_t stereo[256];
-
-    size_t idx = 0;
-    float dcEst = 0.0f;
-    while (idx < N) {
-        if (playRefTone) {
-            for (int i = 0; i < 128; ++i) {
-                float t = (float)(idx + i) / AUDIO_SR;
-                int16_t s = (int16_t)(sinf(2.0f * PI * 1000.0f * t) * 12000.0f);
-                stereo[2 * i] = s;
-                stereo[2 * i + 1] = s;
-            }
-            size_t bw = 0;
-            i2s_write(I2S_NUM_1, stereo, sizeof(stereo), &bw, pdMS_TO_TICKS(20));
-        }
-
-        size_t chunk = min((size_t)256, N - idx);
-        if (i2s_read(I2S_NUM_0, raw, chunk * sizeof(int32_t), &br, pdMS_TO_TICKS(50)) == ESP_OK) {
-            size_t got = br / sizeof(int32_t);
-            for (size_t i = 0; i < got; ++i) {
-                float v = (float)(raw[i] >> 14);
-                dcEst = dcEst * 0.995f + v * 0.005f;
-                int32_t ac = (int32_t)((v - dcEst) * 8.0f);
-                pcm[idx++] = (int16_t)constrain(ac, -32768, 32767);
-            }
+    // 2. Push button: short press = context action, long press (0.8s) = toggle Mirror Mode
+    bool sw = digitalRead(PIN_ENC_SW);
+    if (swLast == HIGH && sw == LOW) {
+        swDownMs = nowMs;
+        swLongDone = false;
+    } else if (sw == LOW && !swLongDone && (nowMs - swDownMs >= 800)) {
+        swLongDone = true;
+        mirrorMode = !mirrorMode;
+        prefs.putBool("mirror", mirrorMode);
+        applyMirrorSetting();
+        showToast(mirrorMode ? "MIRROR: ON" : "MIRROR: OFF", 1200);
+        playChirp(mirrorMode ? 1046.5f : 523.25f, 90, 0.20f);
+    } else if (swLast == LOW && sw == HIGH) {
+        if (!swLongDone && (nowMs - swDownMs >= 25)) {
+            handleShortPress();
         }
     }
+    swLast = sw;
 
-    if (playRefTone) {
-        memset(stereo, 0, sizeof(stereo));
-        size_t bw = 0;
-        for (int k = 0; k < 4; ++k) i2s_write(I2S_NUM_1, stereo, sizeof(stereo), &bw, pdMS_TO_TICKS(20));
+    // 3. Optional 49E Hall sensor magnet interaction
+    if (hallEnabled && (nowMs - lastHallTrigMs > 900)) {
+        int diff = readHallAvg() - hallBaseline;
+        if (diff > 220) {        // North pole (+) -> Feed fish or Heart eyes
+            lastHallTrigMs = nowMs;
+            if (currentMode == HoloMode::AQUARIUM) aquarium.dropFood(6);
+            else eyeState.loveUntilMs = nowMs + 2200;
+            playChirp(1396.9f, 60, 0.16f);
+        } else if (diff < -220) { // South pole (-) -> Heart eyes
+            lastHallTrigMs = nowMs;
+            currentMode = HoloMode::EMO_EYES;
+            eyeState.loveUntilMs = nowMs + 2400;
+            playChirp(1568.0f, 65, 0.16f);
+        }
     }
-
-    uint8_t hdr[44];
-    uint32_t dataBytes = N * sizeof(int16_t);
-    writeWavHeader(hdr, dataBytes);
-
-    WiFiClient client = server.client();
-    client.printf("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: %u\r\nConnection: close\r\n\r\n",
-                  (unsigned)(44 + dataBytes));
-    client.write(hdr, 44);
-    const uint8_t* ptr = (const uint8_t*)pcm;
-    size_t rem = dataBytes;
-    while (rem > 0) {
-        size_t w = client.write(ptr, min((size_t)2048, rem));
-        if (w == 0) break;
-        ptr += w;
-        rem -= w;
-    }
-    free(pcm);
-}
-
-void handlePlayPcm() {
-    if (!server.hasArg("plain")) {
-        server.send(400, "text/plain", "No audio body");
-        return;
-    }
-    const String& body = server.arg("plain");
-    const uint8_t* data = (const uint8_t*)body.c_str();
-    size_t len = body.length();
-    // Skip 44-byte WAV header if present
-    if (len > 44 && memcmp(data, "RIFF", 4) == 0) {
-        data += 44;
-        len -= 44;
-    }
-    playMonoPcm16((const int16_t*)data, len / 2);
-    server.send(200, "text/plain", "Played " + String(len) + " bytes");
-}
-
-void handleDiag() {
-    int32_t rmin = 0, rmax = 0, rmean = 0;
-    int lvl = readMicLevel(&rmin, &rmax, &rmean);
-    int hall = readHallAvg();
-    char buf[256];
-    snprintf(buf, sizeof(buf),
-             "{\"ip\":\"%s\",\"mic_lvl\":%d,\"mic_min\":%ld,\"mic_max\":%ld,\"mic_mean\":%ld,\"ec11\":%ld,\"btn_clicks\":%d,\"hall\":%d}",
-             ipStr.c_str(), lvl, (long)rmin, (long)rmax, (long)rmean, (long)(encCount / 4), clickCount, hall);
-    server.send(200, "application/json", buf);
 }
 
 // =============================================================================
-// 5. SETUP & LOOP
+// 4. SETUP & LOOP
 // =============================================================================
 void setup() {
     Serial.begin(115200);
-    delay(300);
-    Serial.println("\n=== HoloCube Milestone 1B: Audio Debug Lab ===");
+    delay(250);
+    Serial.println("\n=== HoloCube 'Teo' v0.2 — Full Color Suite ===");
+
+    prefs.begin("holocube", false);
+    mirrorMode = prefs.getBool("mirror", false);
 
     lcd.init();
     lcd.setBrightness(220);
-    lcd.setRotation(0);
+    applyMirrorSetting();
     canvas.setColorDepth(16);
     canvas.createSprite(240, 240);
 
+    // Splash frame
+    canvas.fillSprite(TFT_BLACK);
+    canvas.setTextColor(rgb565(0, 240, 255));
+    canvas.setTextSize(3);
+    canvas.setCursor(44, 96);
+    canvas.print("HOLOCUBE");
+    canvas.setTextSize(2);
+    canvas.setTextColor(rgb565(255, 200, 60));
+    canvas.setCursor(78, 134);
+    canvas.print("TEO v0.2");
+    canvas.pushSprite(0, 0);
+
+    // Encoder init
     pinMode(PIN_ENC_A, INPUT_PULLUP);
     pinMode(PIN_ENC_B, INPUT_PULLUP);
     pinMode(PIN_ENC_SW, INPUT_PULLUP);
@@ -404,154 +418,99 @@ void setup() {
     attachInterrupt(digitalPinToInterrupt(PIN_ENC_A), onEncoderISR, CHANGE);
     attachInterrupt(digitalPinToInterrupt(PIN_ENC_B), onEncoderISR, CHANGE);
 
+    // Check if 49E Hall sensor is soldered (stable mid-rail ~1400..2700 with low noise)
     analogReadResolution(12);
-    hallBaseline = readHallAvg();
+    int hMin = 4096, hMax = 0, hSum = 0;
+    for (int i = 0; i < 16; ++i) {
+        int v = analogRead(PIN_HALL_OUT);
+        hSum += v;
+        if (v < hMin) hMin = v;
+        if (v > hMax) hMax = v;
+        delay(2);
+    }
+    hallBaseline = hSum / 16;
+    hallEnabled = (hallBaseline > 1400 && hallBaseline < 2700 && (hMax - hMin) < 120);
+    Serial.printf("Hall 49E: %s (baseline=%d, spread=%d)\n", hallEnabled ? "ACTIVE" : "NOT CONNECTED", hallBaseline, hMax - hMin);
 
+    // Audio init + pleasant 2-note startup chime
     initAudio();
-    playTone(523.25f, 150, 0.35f);
-    playTone(659.25f, 150, 0.35f);
-    playTone(783.99f, 220, 0.35f);
+    playChirp(659.25f, 90, 0.22f);
+    playChirp(987.77f, 130, 0.22f);
 
+    // Non-blocking quick Wi-Fi connect for real Vietnam NTP time (UTC+7)
     WiFi.mode(WIFI_STA);
     WiFi.begin(WIFI_SSID, WIFI_PASS);
     uint32_t t0 = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - t0 < 4000) {
-        delay(200);
+    while (WiFi.status() != WL_CONNECTED && millis() - t0 < 3500) {
+        delay(150);
     }
     if (WiFi.status() == WL_CONNECTED) {
-        ipStr = WiFi.localIP().toString();
-        Serial.printf("WiFi OK! http://%s\n", ipStr.c_str());
+        WiFi.setSleep(WIFI_PS_MIN_MODEM);
+        WiFi.setTxPower(WIFI_POWER_11dBm);
+        configTime(7 * 3600, 0, "pool.ntp.org", "time.nist.gov");
+        ntpSynced = true;
+        Serial.printf("WiFi OK! IP=%s\n", WiFi.localIP().toString().c_str());
     } else {
-        ipStr = "No WiFi";
+        Serial.println("WiFi offline -> Uptime clock mode");
     }
 
-    server.on("/", []() { server.send_P(200, "text/html", INDEX_HTML); });
-    server.on("/beep", []() {
-        playTone(523.25f, 150, 0.35f);
-        playTone(659.25f, 150, 0.35f);
-        playTone(783.99f, 220, 0.35f);
-        server.send(200, "text/plain", "OK");
-    });
-    server.on("/rec.wav", HTTP_GET, handleRecWav);
-    server.on("/play", HTTP_POST, handlePlayPcm);
-    server.on("/diag", HTTP_GET, handleDiag);
-    server.begin();
-}
-
-void runSerialAudioCommand(char cmd) {
-    if (cmd == 'D') {
-        int32_t rmin = 0, rmax = 0, rmean = 0;
-        int lvl = readMicLevel(&rmin, &rmax, &rmean);
-        Serial.printf("DIAG mic_lvl=%d min=%ld max=%ld mean=%ld ec11=%ld clicks=%d hall=%d\n",
-                      lvl, (long)rmin, (long)rmax, (long)rmean, (long)(encCount / 4), clickCount, readHallAvg());
-        return;
-    }
-    if (cmd == 'A' || cmd == 'T') {
-        // Record 1.5 seconds (24000 samples = 48000 bytes) in PSRAM and send over USB-CDC!
-        constexpr size_t N = AUDIO_SR * 3 / 2;
-        int16_t* pcm = (int16_t*)ps_malloc(N * sizeof(int16_t));
-        if (!pcm) { Serial.println("ERR PSRAM"); return; }
-
-        int32_t raw[256];
-        size_t br = 0;
-        for (int k = 0; k < 4; ++k) i2s_read(I2S_NUM_0, raw, sizeof(raw), &br, pdMS_TO_TICKS(20));
-
-        bool playRefTone = (cmd == 'T');
-        int16_t stereo[256];
-        size_t idx = 0;
-        float dcEst = 0.0f;
-        while (idx < N) {
-            if (playRefTone) {
-                for (int i = 0; i < 128; ++i) {
-                    float t = (float)(idx + i) / AUDIO_SR;
-                    int16_t s = (int16_t)(sinf(2.0f * PI * 1000.0f * t) * 14000.0f);
-                    stereo[2 * i] = s;
-                    stereo[2 * i + 1] = s;
-                }
-                size_t bw = 0;
-                i2s_write(I2S_NUM_1, stereo, sizeof(stereo), &bw, pdMS_TO_TICKS(20));
-            }
-            size_t chunk = min((size_t)256, N - idx);
-            if (i2s_read(I2S_NUM_0, raw, chunk * sizeof(int32_t), &br, pdMS_TO_TICKS(50)) == ESP_OK) {
-                size_t got = br / sizeof(int32_t);
-                for (size_t i = 0; i < got; ++i) {
-                    float v = (float)(raw[i] >> 14);
-                    dcEst = dcEst * 0.995f + v * 0.005f;
-                    int32_t ac = (int32_t)((v - dcEst) * 8.0f);
-                    pcm[idx++] = (int16_t)constrain(ac, -32768, 32767);
-                }
-            }
-        }
-        if (playRefTone) {
-            memset(stereo, 0, sizeof(stereo));
-            size_t bw = 0;
-            for (int k = 0; k < 4; ++k) i2s_write(I2S_NUM_1, stereo, sizeof(stereo), &bw, pdMS_TO_TICKS(20));
-        }
-
-        Serial.printf("PCM_BEGIN %u\n", (unsigned)(N * sizeof(int16_t)));
-        Serial.flush();
-        const uint8_t* ptr = (const uint8_t*)pcm;
-        size_t rem = N * sizeof(int16_t);
-        while (rem > 0) {
-            size_t w = Serial.write(ptr, min((size_t)1024, rem));
-            ptr += w;
-            rem -= w;
-            delay(1);
-        }
-        Serial.flush();
-        free(pcm);
-    }
+    aquarium.begin();
+    lastFrameMs = millis();
+    showToast(MODE_NAMES[(int)currentMode], 1000);
 }
 
 void loop() {
-    while (Serial.available()) {
-        char c = (char)Serial.read();
-        if (c == 'D' || c == 'A' || c == 'T') runSerialAudioCommand(c);
+    uint32_t nowMs = millis();
+    handleEncoderAndHall(nowMs);
+
+    // Real-time audio FFT runs smoothly whenever Visualizer is active
+    float dt = (nowMs - lastFrameMs) / 1000.0f;
+    if (dt < 0.028f) {
+        delay(2);
+        return;
     }
-    server.handleClient();
+    if (dt > 0.1f) dt = 0.1f;
+    lastFrameMs = nowMs;
 
-    bool sw = digitalRead(PIN_ENC_SW);
-    if (lastSwState == HIGH && sw == LOW) {
-        clickCount++;
-        playTone(1046.5f, 160, 0.35f);
+    if (currentMode == HoloMode::VISUALIZER) {
+        updateVisualizerFromMic(visState, dt);
     }
-    lastSwState = sw;
+    aquarium.update(dt, nowMs);
 
-    lastMicLvl = readMicLevel();
-    int32_t encSteps = encCount / 4;
-
+    // Draw frame to off-screen sprite (zero flicker!)
     canvas.fillSprite(TFT_BLACK);
-    canvas.fillRect(0, 0, 80, 8, TFT_RED);
-    canvas.fillRect(80, 0, 80, 8, TFT_GREEN);
-    canvas.fillRect(160, 0, 80, 8, TFT_BLUE);
+    int hr = currentHour();
+    switch (currentMode) {
+        case HoloMode::AQUARIUM:
+            renderAquariumMode(canvas, aquarium, nowMs, hr);
+            break;
+        case HoloMode::EMO_EYES:
+            renderEmoEyesMode(canvas, eyeState, nowMs, dt, hr);
+            break;
+        case HoloMode::VISUALIZER:
+            renderVisualizerMode(canvas, visState, nowMs, dt);
+            break;
+        case HoloMode::NIXIE:
+            renderNixieClockMode(canvas, nowMs, ntpSynced);
+            break;
+        case HoloMode::REACTOR_3D:
+            renderReactor3DMode(canvas, nowMs, reactorTheme);
+            break;
+        default:
+            break;
+    }
 
-    canvas.setTextColor(TFT_CYAN);
-    canvas.setTextSize(2);
-    canvas.setCursor(10, 18);
-    canvas.print("AUDIO LAB");
+    // Subtle toast pill when switching modes or toggling mirror
+    if (nowMs < toastUntilMs && toastText && toastText[0] != '\0') {
+        int tw = strlen(toastText) * 6 + 16;
+        int tx = (240 - tw) / 2;
+        canvas.fillRoundRect(tx, 10, tw, 18, 9, rgb565(20, 40, 60));
+        canvas.drawRoundRect(tx, 10, tw, 18, 9, rgb565(0, 220, 255));
+        canvas.setTextSize(1);
+        canvas.setTextColor(TFT_WHITE);
+        canvas.setCursor(tx + 8, 15);
+        canvas.print(toastText);
+    }
 
-    canvas.setTextSize(2);
-    canvas.setTextColor(TFT_WHITE);
-    canvas.setCursor(10, 44);
-    canvas.print(ipStr);
-    canvas.drawFastHLine(10, 68, 220, TFT_DARKGREY);
-
-    canvas.setTextColor(TFT_YELLOW);
-    canvas.setCursor(10, 82);
-    canvas.printf("EC11: %ld (#%d)", (long)encSteps, clickCount);
-
-    canvas.setTextColor(TFT_GREEN);
-    canvas.setCursor(10, 120);
-    canvas.printf("MIC : %d%%", lastMicLvl);
-    canvas.drawRect(10, 146, 220, 20, TFT_WHITE);
-    int barW = (lastMicLvl * 216) / 100;
-    uint16_t barCol = (lastMicLvl > 75) ? TFT_RED : ((lastMicLvl > 40) ? TFT_YELLOW : TFT_GREEN);
-    if (barW > 0) canvas.fillRect(12, 148, barW, 16, barCol);
-
-    canvas.setTextSize(1);
-    canvas.setTextColor(TFT_SILVER);
-    canvas.setCursor(10, 195);
-    canvas.print("Mo trinh duyet vao IP tren de test!");
     canvas.pushSprite(0, 0);
-    delay(20);
 }

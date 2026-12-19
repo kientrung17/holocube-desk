@@ -23,7 +23,7 @@
 ## 3. Lộ trình phát triển chuyên nghiệp (Milestones)
 
 - [x] **Milestone 0 — CAD & Hardware Assembly:** Chốt BOM, thiết kế vỏ 3D không ốc `66×66×40 mm`, hàn xong toàn bộ linh kiện.
-- [ ] **Milestone 1 — Hardware Bring-Up (`v0.1`):** Nạp firmware kiểm tra độc lập từng linh kiện trên màn `1.54"` (Màu LCD, xoay/nhấn `EC11`, đọc từ trường Bắc/Nam `49E`, thu âm `INMP441`, phát tiếng `MAX98357A`).
-- [ ] **Milestone 2 — HoloCube Core UI (`v0.2`):** Chế độ lật ảnh gương (Mirror) cho lăng kính 30mm + 4 app chính: **Bể cá ASCII màu** (rắc mồi bằng lọ nam châm `49E`), **Đồng hồ NTP**, **Pomodoro 25/5**, **Giá BTC/ETH/Vàng**, điều hướng mượt bằng núm `EC11`.
+- [x] **Milestone 1 — Hardware Bring-Up (`v0.1`):** Pass toàn bộ LCD `1.54"`, `EC11`, Loa `3525` + `MAX98357A`, Mic `INMP441` (`1000.0 Hz`, `SNR = 67.5 dB`).
+- [x] **Milestone 2 — HoloCube Core UI (`v0.2`):** 5 chế độ neon trên nền đen `#000000` + Mirror mode cho lăng kính 30mm: **Bể cá Tèo** (đổi màu theo giờ), **Đôi mắt cảm xúc Tèo**, **Sóng nhạc FFT 16 dải (`INMP441`)**, **Đồng hồ Nixie Tube + Moon Phase**, **Quả cầu 3D / Arc Reactor** (xoay/nhấn `EC11` + tự nhận cảm biến từ `49E`).
 - [ ] **Milestone 3 — Voice AI "Tèo" (`v0.3`):** Server Python trung gian giữ kết nối WebSocket liên tục với **Gemini Live API** (độ trễ ~1 giây, nói tiếng Việt tự nhiên, ra lệnh bằng giọng nói điều khiển bể cá/đồng hồ).
 - [ ] **Milestone 4 — Waifu GIF & Polish (`v1.0`):** Upload/phát GIF `240×240` qua Web UI, tinh chỉnh chống vọng âm & chế độ ngủ đêm tự giảm độ sáng `BL`.
